@@ -68,3 +68,7 @@ For best results:
 - Line detection: Chroma profile peak finding
 - DeltaE: Euclidean distance in LAB space, Line 1 as reference
 - Measurement region: Central 60% of each line (avoids edge artifacts)
+
+## Reference
+
+Wang, Z., Yu, Y.-C., Ji, X., Ding, Y., Deering, A.J., Chiu, G.T.-C., Allebach, J.P. & Stanciu, L.A. (2026). Rapid, quantitative lateral flow immunoassay using polystyrene-gold composite nanoparticles and CIELAB analysis for on-site detection of *Listeria monocytogenes* in food samples. *Microchimica Acta*, 193, 50. https://doi.org/10.1007/s00604-025-07795-6
