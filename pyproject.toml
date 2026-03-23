@@ -1,0 +1,16 @@
+[project]
+name = "lfia-colorimetric"
+version = "0.1.0"
+description = "Automated CIELAB color analysis for LFIA (Lateral Flow Immunoassay) cassette images"
+requires-python = ">=3.10"
+dependencies = [
+    "opencv-python-headless>=4.8",
+    "scikit-image>=0.22",
+    "scipy>=1.11",
+    "numpy>=1.24",
+    "matplotlib>=3.7",
+    "Pillow>=10.0",
+]
+
+[project.scripts]
+lfia-colorimetric = "main:main"
