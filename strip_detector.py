@@ -144,7 +144,10 @@ def detect_cassettes(
     if not valid_boxes:
         valid_boxes = boxes
 
-    # --- Step 7: Sort left-to-right, then top-to-bottom ---
+    # --- Step 7: Select best 3 cassettes by size consistency ---
+    valid_boxes = _select_top_cassettes(valid_boxes, n=3)
+
+    # --- Step 8: Sort left-to-right, then top-to-bottom ---
     valid_boxes = _sort_boxes(valid_boxes)
 
     return valid_boxes
@@ -202,37 +205,66 @@ def _split_oversized_blobs(
     list[tuple]
         Updated list with oversized blobs split into parts.
     """
-    if len(boxes) < 2:
+    if not boxes:
         return boxes
 
-    # Identify "normal" cassettes: those NOT touching the bottom edge
     edge_margin = 10
+
+    # Collect "normal" dimensions from non-edge-touching cassettes
     normal_heights = [
         bh for _, y, _, bh in boxes
         if y + bh < img_h - edge_margin
     ]
+    normal_widths = [
+        bw for x, _, bw, _ in boxes
+        if x > edge_margin and x + bw < img_w - edge_margin
+    ]
 
     if not normal_heights:
-        # All touch bottom — cannot determine reference height
-        return boxes
+        normal_heights = [bh for _, _, _, bh in boxes]
+    if not normal_widths:
+        normal_widths = [bw for _, _, bw, _ in boxes]
 
     median_h = float(np.median(normal_heights))
+    median_w = float(np.median(normal_widths))
+
+    # Use aspect ratio to estimate expected single-cassette width.
+    # Typical cassette: ~217px wide, ~486px tall -> aspect ~2.2
+    # This handles cases where adjacent cassettes merge into one blob.
+    all_heights = [bh for _, _, _, bh in boxes if bh > 100]
+    if all_heights:
+        expected_w = float(np.median(all_heights)) / 2.2
+        # If median_w is much larger than expected, use expected instead
+        if median_w > expected_w * 1.4:
+            median_w = expected_w
 
     result = []
     for x, y, bw, bh in boxes:
-        if bh > median_h * height_ratio_threshold:
-            # This blob is oversized — split it
+        split_done = False
+
+        # Split horizontally merged cassettes (too wide)
+        if bw > median_w * 1.5 and median_w > 50:
+            n_splits = round(bw / median_w)
+            if n_splits < 2:
+                n_splits = 2
+            split_w = bw // n_splits
+            for i in range(n_splits):
+                sx = x + i * split_w
+                sw = split_w if i < n_splits - 1 else bw - i * split_w
+                result.append((sx, y, sw, bh))
+            split_done = True
+
+        # Split vertically stacked cassettes (too tall)
+        if not split_done and bh > median_h * height_ratio_threshold:
             top_h = int(median_h)
             bottom_y = y + top_h
             bottom_h = bh - top_h
-
-            # Top part: expected to be a normal cassette
             result.append((x, y, bw, top_h))
-
-            # Bottom part: likely a partial cassette (will be filtered later)
             if bottom_h > 20:
                 result.append((x, bottom_y, bw, bottom_h))
-        else:
+            split_done = True
+
+        if not split_done:
             result.append((x, y, bw, bh))
 
     return result
@@ -322,6 +354,39 @@ def _filter_partial_cassettes(
             valid.append((x, y, bw, bh))
 
     return valid
+
+
+def _select_top_cassettes(boxes: list[tuple], n: int = 3) -> list[tuple]:
+    """Select the best n cassettes based on size consistency.
+
+    Since all cassettes have identical dimensions, the correct ones will
+    cluster around the same area. Outliers (partial, merged, or edge-cut)
+    will have very different areas.
+
+    Strategy:
+    1. Compute area for each box.
+    2. Find the median area (most common = correct cassette size).
+    3. Score each box by how close its area is to the median.
+    4. Return the top n boxes with the best scores.
+    """
+    if len(boxes) <= n:
+        return boxes
+
+    areas = [bw * bh for _, _, bw, bh in boxes]
+    median_area = float(np.median(areas))
+
+    # Score: closeness to median area (1.0 = perfect match)
+    scored = []
+    for i, (x, y, bw, bh) in enumerate(boxes):
+        area = bw * bh
+        ratio = area / median_area if median_area > 0 else 0
+        # Penalize both too small and too large
+        score = 1.0 - abs(1.0 - ratio)
+        scored.append((score, i, (x, y, bw, bh)))
+
+    # Sort by score descending, take top n
+    scored.sort(key=lambda s: s[0], reverse=True)
+    return [s[2] for s in scored[:n]]
 
 
 def _sort_boxes(boxes: list[tuple]) -> list[tuple]:
@@ -507,26 +572,40 @@ def _refine_membrane_crop(membrane_rgb: np.ndarray) -> np.ndarray:
         x_start = max(0, peak_col - 25)
         x_end = min(w, peak_col + 25)
 
-    # --- Vertical extent within the selected columns ---
-    strip_cols = membrane_mask[:, x_start:x_end]
-    row_score = np.mean(strip_cols.astype(np.float32), axis=1)
-
-    # Smooth row scores
-    ks_r = max(3, h // 20)
-    if ks_r % 2 == 0:
-        ks_r += 1
-    row_smooth = cv2.GaussianBlur(
-        row_score.reshape(-1, 1).astype(np.float32), (1, ks_r), 0
-    ).flatten()
-
-    row_thresh = max(row_smooth.max() * 0.25, 0.05)
-    content_rows = np.where(row_smooth > row_thresh)[0]
-
-    if len(content_rows) < 20:
-        y_start, y_end = 0, h
+    # --- Vertical extent ---
+    max_keep = 200
+    if h > 300:
+        # Cassette crop (~486px): membrane window is in the middle.
+        # Use content-based row score on the strip columns only to
+        # find the viewing window, then clamp to max 200px.
+        strip_cols = membrane_mask[:, x_start:x_end]
+        row_score = np.mean(strip_cols.astype(np.float32), axis=1)
+        ks_r = max(3, h // 20)
+        if ks_r % 2 == 0:
+            ks_r += 1
+        row_smooth = cv2.GaussianBlur(
+            row_score.reshape(-1, 1).astype(np.float32), (1, ks_r), 0
+        ).flatten()
+        row_thresh = max(row_smooth.max() * 0.25, 0.05)
+        content_rows = np.where(row_smooth > row_thresh)[0]
+        if len(content_rows) >= 20:
+            y_start = int(content_rows[0])
+            y_end = int(content_rows[-1]) + 1
+        else:
+            y_start, y_end = 0, h
+        # Clamp to max 200px centred on content
+        crop_h = y_end - y_start
+        if crop_h > max_keep:
+            center = (y_start + y_end) // 2
+            y_start = max(0, center - max_keep // 2)
+            y_end = min(h, y_start + max_keep)
+    elif h > max_keep:
+        # Direct detection crop (~280px): membrane window is in the
+        # lower portion. Keep the bottom 200px.
+        y_start = h - max_keep
+        y_end = h
     else:
-        y_start = int(content_rows[0])
-        y_end = int(content_rows[-1]) + 1
+        y_start, y_end = 0, h
 
     # Add small padding
     pad = 2
@@ -784,6 +863,180 @@ def _find_contiguous_regions(
 
 
 # ---------------------------------------------------------------------------
+# Direct membrane detection (bypasses cassette detection)
+# ---------------------------------------------------------------------------
+
+def detect_membranes_directly(
+    image: np.ndarray,
+    n: int = 3,
+) -> list[tuple]:
+    """Detect membrane viewing windows directly from the full TIF image.
+
+    This approach bypasses cassette detection entirely, which is useful
+    when adjacent cassettes merge in the binary threshold. Instead, it
+    exploits the fact that membrane windows are the ONLY colored regions
+    in the image — everything else is either black (background) or white
+    (cassette frame).
+
+    Strategy:
+    1. Convert to HSV.
+    2. Create a mask of "membrane-colored" pixels:
+       - Pink/salmon background of the membrane (hue ~0-15 or 160-180,
+         saturation 25-120, value 80-230)
+       - Colored test bands (saturation > 40, value 60-230)
+    3. Apply morphological closing to connect each membrane into a blob.
+    4. Find contours and filter by membrane-like dimensions:
+       - Width: 25-80px, Height: 150-350px, Aspect ratio: 3.0-8.0
+    5. Score candidates by area consistency and reject edge artifacts.
+    6. Return up to *n* bounding boxes sorted left-to-right.
+
+    Parameters
+    ----------
+    image : np.ndarray
+        BGR image as loaded by cv2.imread.
+    n : int
+        Expected number of membranes (default 3).
+
+    Returns
+    -------
+    list[tuple]
+        List of (x, y, w, h) bounding boxes in image coordinates,
+        sorted left-to-right.  May return fewer than *n* if fewer
+        high-quality candidates are found.
+    """
+    h, w = image.shape[:2]
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    sat = hsv[:, :, 1]
+    val = hsv[:, :, 2]
+    hue = hsv[:, :, 0]
+
+    # --- Step 1: Build membrane-colored pixel mask ---
+    # Pink/salmon membrane background
+    is_pink = (
+        ((hue <= 15) | (hue >= 160))
+        & (sat > 25) & (sat < 120)
+        & (val > 80) & (val < 230)
+    )
+    # Colored test bands (red, blue, gold lines on the membrane)
+    is_colored_band = (sat > 40) & (val > 60) & (val < 230)
+
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[is_pink | is_colored_band] = 255
+
+    # --- Step 2: Morphological ops to form solid membrane blobs ---
+    # Close vertically first (membrane is a tall narrow strip)
+    kernel_v = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 15))
+    closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel_v, iterations=5)
+    # Remove small noise specks
+    kernel_open = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+    closed = cv2.morphologyEx(closed, cv2.MORPH_OPEN, kernel_open, iterations=2)
+
+    # --- Step 3: Find contours and filter by membrane dimensions ---
+    contours, _ = cv2.findContours(
+        closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE,
+    )
+
+    edge_margin = 5
+    candidates = []
+    for cnt in contours:
+        x, y, bw, bh = cv2.boundingRect(cnt)
+        area = cv2.contourArea(cnt)
+        if bw == 0 or bh == 0:
+            continue
+        aspect = bh / bw
+
+        # Minimum area
+        if area < 3000:
+            continue
+
+        # Membrane window dimensions: ~40-60px wide, ~270-285px tall
+        if bw > 80 or bh > 350:
+            # Oversized contour — possibly an edge-cut cassette where
+            # membrane and frame merged. Try to extract membrane from it.
+            region_rgb = cv2.cvtColor(image[y:y+bh, x:x+bw], cv2.COLOR_BGR2RGB)
+            refined = _refine_membrane_crop(region_rgb)
+            rh, rw = refined.shape[:2]
+            # Must look like a membrane: narrow, tall, reasonable height
+            if 20 <= rw <= 80 and 80 <= rh <= 250 and rh / rw >= 3.0:
+                rx = x + max(0, (bw - rw) // 2)
+                ry = y + max(0, (bh - rh) // 2)
+                candidates.append((rx, ry, rw, rh, rw * rh, rh / rw, True))
+            continue
+
+        if not (25 <= bw and 150 <= bh):
+            continue
+        if not (3.0 <= aspect <= 8.0):
+            continue
+
+        # Content validation: reject regions that are mostly white
+        # (cassette frame misdetected as membrane). Real membranes have
+        # moderate mean brightness (val ~180-215) and noticeable
+        # saturation (mean sat > 25).
+        region_hsv = hsv[y:y+bh, x:x+bw]
+        region_val_mean = float(np.mean(region_hsv[:, :, 2]))
+        region_sat_mean = float(np.mean(region_hsv[:, :, 1]))
+        if region_val_mean > 225 or region_sat_mean < 20:
+            continue
+
+        # Check if contour touches image edges
+        touches_edge = (
+            x <= edge_margin
+            or y <= edge_margin
+            or x + bw >= w - edge_margin
+            or y + bh >= h - edge_margin
+        )
+
+        candidates.append((x, y, bw, bh, area, aspect, touches_edge))
+
+    if not candidates:
+        return []
+
+    # --- Step 4: Score and select the best *n* candidates ---
+    # Compute median area from non-edge candidates for reference
+    non_edge_areas = [a for _, _, _, _, a, _, te in candidates if not te]
+    if len(non_edge_areas) >= 2:
+        ref_area = float(np.median(non_edge_areas))
+    else:
+        all_areas = sorted(
+            [a for _, _, _, _, a, _, _ in candidates], reverse=True,
+        )
+        ref_area = float(np.median(all_areas[:n]))
+
+    scored = []
+    for x, y, bw, bh, area, asp, touches_edge in candidates:
+        # Area consistency: how close to the reference area
+        ratio = area / ref_area if ref_area > 0 else 0
+        area_score = max(0.0, 1.0 - abs(1.0 - ratio))
+
+        # Penalize edge-touching contours (likely cut-off cassettes)
+        edge_penalty = 0.3 if touches_edge else 0.0
+
+        score = area_score - edge_penalty
+        scored.append((score, x, y, bw, bh, area))
+
+    scored.sort(key=lambda s: s[0], reverse=True)
+    selected = scored[:n]
+
+    # --- Step 5: Validate consistency of the selected set ---
+    # If the weakest candidate has a much smaller area than the top ones,
+    # it's probably a false positive — drop it.  Real membranes cluster
+    # tightly (~9000-12000 area); artifacts are typically <60% of median.
+    sel_areas = [a for _, _, _, _, _, a in selected]
+    if len(sel_areas) >= 2:
+        median_sel = float(np.median(sel_areas))
+        validated = []
+        for sc, x, y, bw, bh, area in selected:
+            if area >= median_sel * 0.65:
+                validated.append((x, y, bw, bh))
+        if validated:
+            return _sort_boxes(validated)
+
+    return _sort_boxes(
+        [(x, y, bw, bh) for _, x, y, bw, bh, _ in selected]
+    )
+
+
+# ---------------------------------------------------------------------------
 # Main processing pipeline
 # ---------------------------------------------------------------------------
 
@@ -822,26 +1075,107 @@ def process_tif(image_path: str) -> list[MembraneROI]:
     if image is None:
         raise ValueError(f"Failed to load image: {image_path}")
 
-    # Detect cassette bounding boxes
-    cassette_boxes = detect_cassettes(image)
+    # --- Strategy 1: Direct membrane detection (saturation-based) ---
+    # Works even when adjacent cassettes merge in the binary threshold,
+    # because it targets colored membrane windows directly.
+    membrane_boxes = detect_membranes_directly(image, n=3)
 
-    results = []
-    for idx, (x, y, bw, bh) in enumerate(cassette_boxes):
-        # Crop cassette from the original image, convert BGR -> RGB
-        cassette_bgr = image[y:y+bh, x:x+bw]
-        cassette_rgb = cv2.cvtColor(cassette_bgr, cv2.COLOR_BGR2RGB)
+    results = []  # list of (x_center, MembraneROI)
+    for x, y, bw, bh in membrane_boxes:
+        membrane_bgr = image[y:y+bh, x:x+bw]
+        membrane_rgb = cv2.cvtColor(membrane_bgr, cv2.COLOR_BGR2RGB)
+        membrane_rgb = _refine_membrane_crop(membrane_rgb)
+        results.append((x + bw // 2, MembraneROI(
+            image=membrane_rgb, cassette_idx=0, source_file=path.name,
+        )))
 
-        # Extract the membrane viewing window
-        membrane_rgb = extract_membrane(cassette_rgb)
+    # --- Strategy 2: Supplement with cassette-based detection ---
+    # When direct detection finds fewer than 3, look for additional
+    # membranes in cassettes not already covered.
+    if len(results) < 3:
+        cassette_boxes = detect_cassettes(image)
+        found_centers = [xc for xc, _ in results]
 
-        roi = MembraneROI(
-            image=membrane_rgb,
-            cassette_idx=idx,
-            source_file=path.name,
-        )
-        results.append(roi)
+        for x, y, bw, bh in cassette_boxes:
+            cx = x + bw // 2
+            # Skip cassettes overlapping with already-found membranes
+            if any(abs(cx - fc) < 100 for fc in found_centers):
+                continue
 
-    return results
+            # Apply _refine_membrane_crop directly to cassette crop
+            # (handles edge-cut cassettes where extract_membrane fails)
+            cassette_bgr = image[y:y+bh, x:x+bw]
+            cassette_rgb = cv2.cvtColor(cassette_bgr, cv2.COLOR_BGR2RGB)
+            membrane_rgb = _refine_membrane_crop(cassette_rgb)
+
+            mh, mw = membrane_rgb.shape[:2]
+            if mw < 15 or mh < 100:
+                continue
+
+            results.append((cx, MembraneROI(
+                image=membrane_rgb, cassette_idx=0, source_file=path.name,
+            )))
+            found_centers.append(cx)
+
+    # Sort by x position (left-to-right) and assign final indices
+    results.sort(key=lambda r: r[0])
+    return [
+        MembraneROI(image=roi.image, cassette_idx=i, source_file=roi.source_file)
+        for i, (_, roi) in enumerate(results)
+    ]
+
+
+def _is_valid_membrane(membrane_rgb: np.ndarray) -> bool:
+    """Check if a membrane crop is valid (tall strip with colored bands).
+
+    Rejects:
+    - Too small or too wide (not a strip shape)
+    - No visible chroma peaks (no colored bands)
+    - Aspect ratio < 3.0 (should be tall and narrow)
+    """
+    h, w = membrane_rgb.shape[:2]
+
+    # Minimum size
+    if h < 50 or w < 10:
+        return False
+
+    # Must be portrait (taller than wide), aspect >= 3.0
+    if h / w < 3.0:
+        return False
+
+    # Width should be reasonable for a membrane strip (20-80px typical)
+    if w < 20 or w > 100:
+        return False
+
+    # Reject dark regions (black background captured instead of membrane)
+    mean_brightness = np.mean(membrane_rgb)
+    if mean_brightness < 80:
+        return False
+
+    # Must have at least 2 chroma peaks (colored bands)
+    from skimage.color import rgb2lab
+    from scipy.signal import find_peaks
+
+    img = membrane_rgb.astype(np.float64) / 255.0
+    lab = rgb2lab(img)
+    chroma = np.sqrt(lab[:, :, 1] ** 2 + lab[:, :, 2] ** 2)
+    profile = np.mean(chroma, axis=1)
+
+    # Smooth
+    if len(profile) > 10:
+        kernel = np.ones(max(3, len(profile) // 20))
+        kernel /= kernel.sum()
+        padded = np.pad(profile, len(kernel) // 2, mode="reflect")
+        profile = np.convolve(padded, kernel, mode="valid")[:h]
+
+    sig_range = profile.max() - profile.min()
+    if sig_range < 2.0:
+        return False
+
+    peaks, _ = find_peaks(profile, distance=max(3, h // 10),
+                          prominence=sig_range * 0.05)
+
+    return len(peaks) >= 2
 
 
 # ---------------------------------------------------------------------------
@@ -883,13 +1217,25 @@ if __name__ == "__main__":
                 pil_img = PILImage.open(str(img_path)).convert("RGB")
                 image = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
 
+            # Direct membrane detection
+            membrane_boxes = detect_membranes_directly(image, n=3)
+            print(f"  Direct membrane detection: {len(membrane_boxes)} found")
+            for i, (x, y, bw, bh) in enumerate(membrane_boxes):
+                print(f"    M{i}: bbox=({x}, {y}, {bw}, {bh})")
+
+            strategy = (
+                "direct" if len(membrane_boxes) >= 3 else "cassette-based"
+            )
+
+            # Cassette detection (for diagnostics)
             boxes = detect_cassettes(image)
-            print(f"  Detected {len(boxes)} cassettes:")
+            print(f"  Cassette detection: {len(boxes)} found")
             for i, (x, y, bw, bh) in enumerate(boxes):
                 print(f"    C{i}: bbox=({x}, {y}, {bw}, {bh})")
 
             rois = process_tif(str(img_path))
-            print(f"  Extracted {len(rois)} membrane ROIs")
+            print(f"  Extracted {len(rois)} membrane ROIs"
+                  f" (strategy: {strategy})")
 
             out_dir = img_path.parent / "output"
             os.makedirs(out_dir, exist_ok=True)
