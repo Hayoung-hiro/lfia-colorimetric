@@ -422,63 +422,6 @@ def _sort_boxes(boxes: list[tuple]) -> list[tuple]:
     return result
 
 
-# ---------------------------------------------------------------------------
-# Membrane extraction
-# ---------------------------------------------------------------------------
-
-def extract_membrane(cassette_rgb: np.ndarray) -> np.ndarray:
-    """Extract the viewing window (membrane area) from a cassette.
-
-    The membrane is the rectangular area inside the cassette where the
-    colored lines are visible. It has a pinkish/salmon color distinct
-    from the white cassette frame. The membrane window is typically in
-    the upper-middle portion of the cassette.
-
-    Strategy:
-    1. Convert to HSV and use saturation to distinguish the colored
-       membrane region from the white plastic frame.
-    2. Build a binary mask of "colored" pixels (saturation > threshold
-       AND brightness not too dark).
-    3. Find the largest rectangular-ish contour in that mask — that is
-       the viewing window.
-    4. If contour-based detection fails, fall back to row/column
-       profiling of the saturation channel.
-    5. Crop tightly to the membrane region.
-
-    Parameters
-    ----------
-    cassette_rgb : np.ndarray
-        Cropped cassette image in RGB color space.
-
-    Returns
-    -------
-    np.ndarray
-        Cropped membrane image in RGB.
-    """
-    h, w = cassette_rgb.shape[:2]
-    if h < 30 or w < 20:
-        return cassette_rgb
-
-    # Convert RGB -> BGR for OpenCV processing, then to HSV
-    cassette_bgr = cv2.cvtColor(cassette_rgb, cv2.COLOR_RGB2BGR)
-    hsv = cv2.cvtColor(cassette_bgr, cv2.COLOR_BGR2HSV)
-
-    # --- Strategy 1: Saturation-based contour detection ---
-    membrane = _extract_membrane_by_saturation_contour(cassette_rgb, hsv, h, w)
-    if membrane is not None:
-        mh, mw = membrane.shape[:2]
-        # Reject if result is too similar to input (entire cassette returned)
-        if mh * mw < h * w * 0.75:
-            return _refine_membrane_crop(membrane)
-
-    # --- Strategy 2: Row/column profiling ---
-    membrane = _extract_membrane_by_profile(cassette_rgb, hsv, h, w)
-    if membrane is not None:
-        return _refine_membrane_crop(membrane)
-
-    # --- Fallback: center crop ---
-    return _refine_membrane_crop(_center_crop_membrane(cassette_rgb, h, w))
-
 
 def _refine_membrane_crop(membrane_rgb: np.ndarray) -> np.ndarray:
     """Second-pass filter: find the narrow vertical membrane strip.
@@ -675,165 +618,12 @@ def _trim_white_edges(
     return membrane_rgb[:, x_start:x_end, :].copy()
 
 
-def _extract_membrane_by_saturation_contour(
-    cassette_rgb: np.ndarray,
-    hsv: np.ndarray,
-    h: int,
-    w: int,
-) -> np.ndarray | None:
-    """Find the membrane viewing window via saturation-based contour detection.
 
-    The membrane has color saturation (pinkish, with colored bands) while
-    the white plastic frame has very low saturation. By thresholding on
-    saturation, we isolate the colored region and find its bounding rect.
-    """
-    sat = hsv[:, :, 1]
-    val = hsv[:, :, 2]
-
-    # Membrane pixels: some color saturation AND not too dark
-    mask = np.zeros((h, w), dtype=np.uint8)
-    mask[(sat > 25) & (val > 60)] = 255
-
-    # Close small gaps in the membrane region
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=3)
-
-    # Open to remove noise (handwriting, small artifacts)
-    kernel_open = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel_open, iterations=1)
-
-    # Find contours and select the largest rectangular one
-    contours, _ = cv2.findContours(
-        mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE,
-    )
-    if not contours:
-        return None
-
-    min_membrane_area = h * w * 0.05
-    candidates = []
-    for cnt in contours:
-        area = cv2.contourArea(cnt)
-        if area < min_membrane_area:
-            continue
-        x, y, bw, bh = cv2.boundingRect(cnt)
-        rect_area = bw * bh
-        if rect_area == 0:
-            continue
-        rectangularity = area / rect_area
-        aspect = bh / bw if bw > 0 else 0
-        if rectangularity > 0.4 and aspect > 0.8:
-            candidates.append((x, y, bw, bh, area, rectangularity))
-
-    if not candidates:
-        return None
-
-    # Pick the largest candidate
-    candidates.sort(key=lambda c: c[4], reverse=True)
-    x, y, bw, bh = candidates[0][:4]
-
-    # Add small padding
-    pad = 2
-    x = max(0, x - pad)
-    y = max(0, y - pad)
-    bw = min(w - x, bw + 2 * pad)
-    bh = min(h - y, bh + 2 * pad)
-
-    cropped = cassette_rgb[y:y+bh, x:x+bw].copy()
-
-    if cropped.shape[0] < 20 or cropped.shape[1] < 10:
-        return None
-
-    return cropped
-
-
-def _extract_membrane_by_profile(
-    cassette_rgb: np.ndarray,
-    hsv: np.ndarray,
-    h: int,
-    w: int,
-) -> np.ndarray | None:
-    """Extract membrane by analyzing row-wise and column-wise saturation profiles.
-
-    The membrane region has higher mean saturation than the white frame.
-    """
-    sat = hsv[:, :, 1].astype(np.float32)
-    val = hsv[:, :, 2].astype(np.float32)
-
-    # Mask out very dark pixels before computing profiles
-    valid_mask = val > 50
-    sat_masked = sat.copy()
-    sat_masked[~valid_mask] = 0
-
-    col_profile = np.mean(sat_masked, axis=0)
-    col_smooth = _smooth_1d(col_profile, max(3, w // 15))
-
-    row_profile = np.mean(sat_masked, axis=1)
-    row_smooth = _smooth_1d(row_profile, max(3, h // 15))
-
-    col_positive = col_smooth[col_smooth > 0]
-    row_positive = row_smooth[row_smooth > 0]
-
-    if len(col_positive) == 0 or len(row_positive) == 0:
-        return None
-
-    col_thresh = np.percentile(col_positive, 30)
-    row_thresh = np.percentile(row_positive, 30)
-
-    col_mask = col_smooth > col_thresh
-    row_mask = row_smooth > row_thresh
-
-    col_regions = _find_contiguous_regions(col_mask, min_width=max(5, w // 10))
-    row_regions = _find_contiguous_regions(row_mask, min_width=max(5, h // 10))
-
-    if not col_regions or not row_regions:
-        return None
-
-    col_regions.sort(key=lambda r: r[1] - r[0], reverse=True)
-    row_regions.sort(key=lambda r: r[1] - r[0], reverse=True)
-
-    x_start, x_end = col_regions[0]
-    y_start, y_end = row_regions[0]
-
-    crop_w = x_end - x_start
-    crop_h = y_end - y_start
-    if crop_w < w * 0.15 or crop_h < h * 0.15:
-        return None
-
-    return cassette_rgb[y_start:y_end, x_start:x_end].copy()
-
-
-def _center_crop_membrane(
-    cassette_rgb: np.ndarray,
-    h: int,
-    w: int,
-) -> np.ndarray:
-    """Fallback: crop the center portion of the cassette as the membrane.
-
-    Assumes the membrane is roughly centered horizontally and in the
-    upper 60% vertically.
-    """
-    x_margin = int(w * 0.20)
-    y_start = int(h * 0.10)
-    y_end = int(h * 0.70)
-
-    return cassette_rgb[y_start:y_end, x_margin:w-x_margin].copy()
 
 
 # ---------------------------------------------------------------------------
 # Utility functions
 # ---------------------------------------------------------------------------
-
-def _smooth_1d(profile: np.ndarray, window: int) -> np.ndarray:
-    """Smooth a 1-D profile with a Gaussian blur."""
-    if window < 3:
-        return profile
-    if window % 2 == 0:
-        window += 1
-    return cv2.GaussianBlur(
-        profile.reshape(1, -1).astype(np.float32),
-        (window, 1), 0,
-    ).flatten()
-
 
 def _find_contiguous_regions(
     mask: np.ndarray,
@@ -1103,7 +893,6 @@ def process_tif(image_path: str) -> list[MembraneROI]:
                 continue
 
             # Apply _refine_membrane_crop directly to cassette crop
-            # (handles edge-cut cassettes where extract_membrane fails)
             cassette_bgr = image[y:y+bh, x:x+bw]
             cassette_rgb = cv2.cvtColor(cassette_bgr, cv2.COLOR_BGR2RGB)
             membrane_rgb = _refine_membrane_crop(cassette_rgb)
@@ -1124,67 +913,6 @@ def process_tif(image_path: str) -> list[MembraneROI]:
         for i, (_, roi) in enumerate(results)
     ]
 
-
-def _is_valid_membrane(membrane_rgb: np.ndarray) -> bool:
-    """Check if a membrane crop is valid (tall strip with colored bands).
-
-    Rejects:
-    - Too small or too wide (not a strip shape)
-    - No visible chroma peaks (no colored bands)
-    - Aspect ratio < 3.0 (should be tall and narrow)
-    """
-    h, w = membrane_rgb.shape[:2]
-
-    # Minimum size
-    if h < 50 or w < 10:
-        return False
-
-    # Must be portrait (taller than wide), aspect >= 3.0
-    if h / w < 3.0:
-        return False
-
-    # Width should be reasonable for a membrane strip (20-80px typical)
-    if w < 20 or w > 100:
-        return False
-
-    # Reject dark regions (black background captured instead of membrane)
-    mean_brightness = np.mean(membrane_rgb)
-    if mean_brightness < 80:
-        return False
-
-    # Must have at least 2 chroma peaks (colored bands)
-    from skimage.color import rgb2lab
-    from scipy.signal import find_peaks
-
-    img = membrane_rgb.astype(np.float64) / 255.0
-    lab = rgb2lab(img)
-    chroma = np.sqrt(lab[:, :, 1] ** 2 + lab[:, :, 2] ** 2)
-    profile = np.mean(chroma, axis=1)
-
-    # Smooth
-    if len(profile) > 10:
-        kernel = np.ones(max(3, len(profile) // 20))
-        kernel /= kernel.sum()
-        padded = np.pad(profile, len(kernel) // 2, mode="reflect")
-        profile = np.convolve(padded, kernel, mode="valid")[:h]
-
-    sig_range = profile.max() - profile.min()
-    if sig_range < 2.0:
-        return False
-
-    peaks, _ = find_peaks(profile, distance=max(3, h // 10),
-                          prominence=sig_range * 0.05)
-
-    return len(peaks) >= 2
-
-
-# ---------------------------------------------------------------------------
-# Backward compatibility alias
-# ---------------------------------------------------------------------------
-
-def process_image(image_path: str) -> list[MembraneROI]:
-    """Alias for process_tif -- kept for backward compatibility."""
-    return process_tif(image_path)
 
 
 # ---------------------------------------------------------------------------

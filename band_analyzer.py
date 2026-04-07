@@ -110,12 +110,11 @@ def _select_evenly_spaced_triplet(
     peaks: np.ndarray,
     scores: np.ndarray,
     spacing_weight: float = 0.6,
-    max_span: int | None = None,
 ) -> list[int]:
     """Select 3 peaks that balance even spacing with high score.
 
-    Real LFIA bands are roughly equally spaced (~40px gaps). Lane marks
-    and sample-pad artifacts break this pattern. By preferring evenly-
+    Real LFIA bands are roughly equally spaced. Lane marks and
+    sample-pad artifacts break this pattern. By preferring evenly-
     spaced triplets we naturally exclude such false peaks.
     """
     from itertools import combinations
@@ -134,13 +133,8 @@ def _select_evenly_spaced_triplet(
         if gap1 <= 0 or gap2 <= 0:
             continue
         spacing_score = min(gap1, gap2) / max(gap1, gap2)
-        span_factor = 1.0
-        if max_span is not None:
-            span = p2 - p0
-            if span > max_span:
-                span_factor = max_span / span
         chroma_score = sum(scores[i] for i in combo) / (3 * score_max)
-        quality = (spacing_weight * spacing_score * span_factor
+        quality = (spacing_weight * spacing_score
                    + (1 - spacing_weight) * chroma_score)
         if quality > best_quality:
             best_quality = quality
