@@ -377,6 +377,7 @@ def verify_cassette_structure(
     # 1. Primary anchor: pink dimensions + horizontal band signal
     if primary.kind == "pink":
         px, py, pw, ph = primary.bbox
+        landmarks["pink_bbox"] = primary.bbox  # used by membrane crop
         aspect = ph / pw if pw > 0 else 0.0
         dims_ok = (
             PINK_W_RANGE[0] <= pw <= PINK_W_RANGE[1]
@@ -568,12 +569,63 @@ def detect_cassettes(
 
 
 def crop_membrane_window(cassette_bgr: np.ndarray) -> np.ndarray:
-    """Fixed-fraction membrane crop. No Sobel, no ink-flattening."""
+    """Fixed-fraction membrane crop within a cassette bbox.
+
+    Used as the FALLBACK path when the cassette was detected via S-well
+    or white-outline anchor (no pink_bbox available).  When a pink
+    anchor is available, ``crop_membrane_from_pink_bbox`` produces a
+    tighter, label-free crop and is preferred.
+    """
     h, w = cassette_bgr.shape[:2]
     y_top = int(h * MEMBRANE_TOP_FRAC)
     y_bot = int(h * MEMBRANE_BOT_FRAC)
     pad_x = int(w * MEMBRANE_X_PAD_FRAC)
     return cassette_bgr[y_top:y_bot, pad_x:w - pad_x].copy()
+
+
+# Pink-bbox-based membrane crop parameters
+# ---------------------------------------
+# The pink anchor captures the entire visible membrane area.  The top
+# ~33% of pink_bbox contains the printed 3-hole alignment pattern
+# (above the actual band region); skipping it yields a clean band-only
+# crop.  The horizontal margin is small absolute pixels because pink
+# width is already a tight fit on the membrane (~50px).
+PINK_CROP_SKIP_TOP_FRAC = 0.33
+PINK_CROP_X_MARGIN_PX = 0      # tight on pink_bbox; band_analyzer's
+                                # CENTRAL_MARGIN=0.20 already provides
+                                # an inner buffer for chroma analysis.
+
+
+def crop_membrane_from_pink_bbox(
+    image_bgr: np.ndarray, pink_bbox: tuple,
+) -> np.ndarray:
+    """Crop the membrane band region directly from the pink anchor bbox.
+
+    Parameters
+    ----------
+    image_bgr : np.ndarray
+        Full source image in BGR.
+    pink_bbox : tuple
+        ``(x, y, w, h)`` of the pink anchor in image coordinates.
+
+    Returns
+    -------
+    np.ndarray
+        BGR crop containing the band region with a small horizontal
+        margin.  Top ``PINK_CROP_SKIP_TOP_FRAC`` of pink_bbox (3-hole
+        pattern area) is excluded.
+    """
+    H, W = image_bgr.shape[:2]
+    px, py, pw, ph = pink_bbox
+
+    skip_top = int(ph * PINK_CROP_SKIP_TOP_FRAC)
+    new_y = py + skip_top
+    new_h = ph - skip_top
+    new_x = max(0, px - PINK_CROP_X_MARGIN_PX)
+    new_w = min(W - new_x, pw + 2 * PINK_CROP_X_MARGIN_PX)
+    new_y = max(0, new_y)
+    new_h = min(H - new_y, new_h)
+    return image_bgr[new_y:new_y + new_h, new_x:new_x + new_w].copy()
 
 
 def process_tif(
@@ -601,11 +653,22 @@ def process_tif(
 
     rois: list[MembraneROI] = []
     for idx, det in enumerate(detections):
-        cx, cy, cw, ch = det.bbox
-        cassette_bgr = image[cy:cy + ch, cx:cx + cw]
-        if cassette_bgr.size == 0:
+        # Preferred path: pink anchor verified the cassette, use its bbox
+        # directly for a tight, label-free membrane crop.  Fallback:
+        # cassette was detected via S-well or outline anchor — use the
+        # fixed-fraction membrane crop on the cassette bbox.
+        pink_bbox = det.landmarks.get("pink_bbox")
+        if pink_bbox is not None:
+            membrane_bgr = crop_membrane_from_pink_bbox(image, pink_bbox)
+        else:
+            cx, cy, cw, ch = det.bbox
+            cassette_bgr = image[cy:cy + ch, cx:cx + cw]
+            if cassette_bgr.size == 0:
+                continue
+            membrane_bgr = crop_membrane_window(cassette_bgr)
+        if membrane_bgr.size == 0:
             continue
-        membrane_bgr = crop_membrane_window(cassette_bgr)
+
         membrane_rgb = cv2.cvtColor(membrane_bgr, cv2.COLOR_BGR2RGB)
         rois.append(MembraneROI(
             image=membrane_rgb,
@@ -655,11 +718,21 @@ def visualize_detection(
         )
         ax.add_patch(rect)
 
-        # Membrane bbox (fixed-fraction within cassette)
-        my0 = y + int(h * MEMBRANE_TOP_FRAC)
-        my1 = y + int(h * MEMBRANE_BOT_FRAC)
-        mx0 = x + int(w * MEMBRANE_X_PAD_FRAC)
-        mx1 = x + w - int(w * MEMBRANE_X_PAD_FRAC)
+        # Membrane bbox: prefer pink-bbox-based when available, fall
+        # back to fixed-fraction within cassette
+        pink_bbox = det.landmarks.get("pink_bbox")
+        if pink_bbox is not None:
+            px, py, pw, ph = pink_bbox
+            skip_top = int(ph * PINK_CROP_SKIP_TOP_FRAC)
+            mx0 = max(0, px - PINK_CROP_X_MARGIN_PX)
+            mx1 = px + pw + PINK_CROP_X_MARGIN_PX
+            my0 = py + skip_top
+            my1 = py + ph
+        else:
+            my0 = y + int(h * MEMBRANE_TOP_FRAC)
+            my1 = y + int(h * MEMBRANE_BOT_FRAC)
+            mx0 = x + int(w * MEMBRANE_X_PAD_FRAC)
+            mx1 = x + w - int(w * MEMBRANE_X_PAD_FRAC)
         membrane_rect = patches.Rectangle(
             (mx0, my0), mx1 - mx0, my1 - my0, linewidth=1.5,
             edgecolor="cyan", facecolor="none", linestyle="--",
@@ -698,13 +771,19 @@ def visualize_detection(
     fig.savefig(save_dir / f"{stem}_overlay.png", dpi=120)
     plt.close(fig)
 
-    # Also save individual membrane crops
+    # Also save individual membrane crops (mirrors process_tif logic)
     for idx, det in enumerate(detections):
-        x, y, w, h = det.bbox
-        cassette_bgr = image_bgr[y:y + h, x:x + w]
-        if cassette_bgr.size == 0:
+        pink_bbox = det.landmarks.get("pink_bbox")
+        if pink_bbox is not None:
+            membrane_bgr = crop_membrane_from_pink_bbox(image_bgr, pink_bbox)
+        else:
+            x, y, w, h = det.bbox
+            cassette_bgr = image_bgr[y:y + h, x:x + w]
+            if cassette_bgr.size == 0:
+                continue
+            membrane_bgr = crop_membrane_window(cassette_bgr)
+        if membrane_bgr.size == 0:
             continue
-        membrane_bgr = crop_membrane_window(cassette_bgr)
         cv2.imwrite(
             str(save_dir / f"{stem}_C{idx}_membrane.png"),
             membrane_bgr,
