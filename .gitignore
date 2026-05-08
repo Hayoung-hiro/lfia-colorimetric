@@ -1,8 +1,14 @@
 __pycache__/
 *.pyc
 output*/
+debug*/
 .omc/
 *.egg-info/
 dist/
 build/
 .env
+
+# Agent skills (mattpocock/skills + .claude junction)
+.claude/
+.agents/
+skills-lock.json

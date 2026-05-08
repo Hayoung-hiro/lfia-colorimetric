@@ -37,15 +37,19 @@ def make_membrane_label(roi: MembraneROI) -> str:
     return f"{src}_C{roi.cassette_idx}"
 
 
-def analyze_file(image_path: str, output_dir: Path) -> list[dict]:
+def analyze_file(
+    image_path: str,
+    output_dir: Path,
+    n_cassettes: int = 3,
+) -> list[dict]:
     """Process a single image through the full pipeline."""
     print(f"\n{'='*60}")
     print(f"Processing: {Path(image_path).name}")
     print(f"{'='*60}")
 
-    rois = process_tif(image_path)
-    n_cassettes = max((r.cassette_idx for r in rois), default=-1) + 1
-    print(f"  Found {len(rois)} membrane(s) from {n_cassettes} cassette(s)")
+    rois = process_tif(image_path, n_cassettes=n_cassettes)
+    n_found = max((r.cassette_idx for r in rois), default=-1) + 1
+    print(f"  Found {len(rois)} membrane(s) from {n_found} cassette(s)")
 
     results = []
     for roi in rois:
@@ -140,6 +144,11 @@ def main():
         "--output", "-o", type=Path, default=None,
         help="Output directory for results (default: <input>/output)",
     )
+    parser.add_argument(
+        "--n-cassettes", "-n", type=int, default=3,
+        help="Expected number of fully-visible cassettes per image "
+             "(default: 3)",
+    )
     args = parser.parse_args()
 
     # Determine input files
@@ -167,7 +176,9 @@ def main():
 
     all_results = []
     for img_path in image_files:
-        results = analyze_file(str(img_path), output_dir)
+        results = analyze_file(
+            str(img_path), output_dir, n_cassettes=args.n_cassettes,
+        )
         all_results.extend(results)
 
     valid_results = [r for r in all_results if r.get("deltaE_L2vsL1") is not None]
