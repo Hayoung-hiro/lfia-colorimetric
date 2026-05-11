@@ -49,12 +49,6 @@ def plot_membrane_analysis(
     Panel 3  ΔE heatmap (colormap ``hot``)
     Panel 4  Text summary (ΔE vs Line 1)
     """
-    # ---- Normalise line access (support both dict and object styles) ----
-    def _attr(obj, key):
-        if isinstance(obj, dict):
-            return obj[key]
-        return getattr(obj, key)
-
     h = membrane_rgb.shape[0]
     row_indices = np.arange(h)
 
@@ -81,24 +75,20 @@ def plot_membrane_analysis(
     ax1.set_ylabel("Row (px)", fontsize=9)
 
     for line in lines:
-        y0 = _attr(line, "y_start")
-        y1 = _attr(line, "y_end")
-        label = _attr(line, "label")
-        idx = _attr(line, "line_idx")
-        color = line_colors[idx % len(line_colors)]
+        color = line_colors[line.line_idx % len(line_colors)]
         width = membrane_rgb.shape[1]
         rect = patches.Rectangle(
-            (0, y0), width, y1 - y0,
+            (0, line.y_start), width, line.y_end - line.y_start,
             linewidth=1.5,
             edgecolor=color,
             facecolor=color,
             alpha=0.25,
-            label=label,
+            label=line.label,
         )
         ax1.add_patch(rect)
         ax1.text(
-            2, (y0 + y1) / 2,
-            label,
+            2, (line.y_start + line.y_end) / 2,
+            line.label,
             color=color,
             fontsize=8,
             fontweight="bold",
@@ -120,12 +110,9 @@ def plot_membrane_analysis(
 
     # Mark line boundaries as horizontal lines
     for line in lines:
-        y0 = _attr(line, "y_start")
-        y1 = _attr(line, "y_end")
-        idx = _attr(line, "line_idx")
-        color = line_colors[idx % len(line_colors)]
-        ax2.axhline(y0, color=color, linewidth=1.0, linestyle="--", alpha=0.8)
-        ax2.axhline(y1, color=color, linewidth=1.0, linestyle=":",  alpha=0.8)
+        color = line_colors[line.line_idx % len(line_colors)]
+        ax2.axhline(line.y_start, color=color, linewidth=1.0, linestyle="--", alpha=0.8)
+        ax2.axhline(line.y_end, color=color, linewidth=1.0, linestyle=":",  alpha=0.8)
 
     # ------------------------------------------------------------------
     # Panel 3 — ΔE heatmap
