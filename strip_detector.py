@@ -27,11 +27,6 @@ from scipy.signal import find_peaks
 from kit_spec import KitSpec, LFIA_STANDARD
 
 
-# Kit-physical fractions (cassette geometry, pink/S-well position,
-# membrane crop fractions) live in ``kit_spec.KitSpec``.  Top-level
-# functions accept ``kit=LFIA_STANDARD`` and pass the relevant fields
-# down to helpers.
-
 # ============================================================
 # HSV thresholds
 # ============================================================

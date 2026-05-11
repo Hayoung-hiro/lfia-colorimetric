@@ -1,8 +1,12 @@
-import numpy as np
-import matplotlib.pyplot as plt
-import matplotlib.patches as patches
-from pathlib import Path
 import csv
+from dataclasses import asdict, fields
+from pathlib import Path
+
+import matplotlib.patches as patches
+import matplotlib.pyplot as plt
+import numpy as np
+
+from result_schema import AnalysisRecord
 
 
 # ---------------------------------------------------------------------------
@@ -313,9 +317,6 @@ def save_results_csv(results: list, save_path: str):
     save_path : str
         Destination CSV path (parent directories are created if missing).
     """
-    from dataclasses import asdict, fields
-    from result_schema import AnalysisRecord
-
     columns = [f.name for f in fields(AnalysisRecord)]
     Path(save_path).parent.mkdir(parents=True, exist_ok=True)
 

@@ -23,6 +23,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 
+def _r4(x: float | None) -> float | None:
+    """Round to 4 decimals; pass ``None`` through unchanged."""
+    return None if x is None else round(x, 4)
+
+
 @dataclass
 class AnalysisRecord:
     """One row of the results CSV.
@@ -81,7 +86,7 @@ class AnalysisRecord:
         l1_L, l1_a, l1_b = result.line1_mean_lab
         l2_L, l2_a, l2_b = result.line2_mean_lab
         l3_L, l3_a, l3_b = result.line3_mean_lab
-        statuses = result.line_statuses or []
+        s1, s2, s3 = result.line_statuses
         return cls(
             source_file=source_file,
             cassette_idx=cassette_idx,
@@ -89,17 +94,17 @@ class AnalysisRecord:
             anchor_type=anchor_type,
             confidence=confidence,
             cassette_score=cassette_score,
-            line1_L=round(l1_L, 4), line1_a=round(l1_a, 4), line1_b=round(l1_b, 4),
-            line2_L=round(l2_L, 4), line2_a=round(l2_a, 4), line2_b=round(l2_b, 4),
-            line3_L=round(l3_L, 4), line3_a=round(l3_a, 4), line3_b=round(l3_b, 4),
-            deltaE_L2vsL1=round(result.deltaE_line2_vs_line1, 4),
-            deltaE_L2vsL1_std=round(result.deltaE_line2_vs_line1_std, 4),
-            deltaE_L3vsL1=round(result.deltaE_line3_vs_line1, 4),
-            deltaE_L3vsL1_std=round(result.deltaE_line3_vs_line1_std, 4),
+            line1_L=_r4(l1_L), line1_a=_r4(l1_a), line1_b=_r4(l1_b),
+            line2_L=_r4(l2_L), line2_a=_r4(l2_a), line2_b=_r4(l2_b),
+            line3_L=_r4(l3_L), line3_a=_r4(l3_a), line3_b=_r4(l3_b),
+            deltaE_L2vsL1=_r4(result.deltaE_line2_vs_line1),
+            deltaE_L2vsL1_std=_r4(result.deltaE_line2_vs_line1_std),
+            deltaE_L3vsL1=_r4(result.deltaE_line3_vs_line1),
+            deltaE_L3vsL1_std=_r4(result.deltaE_line3_vs_line1_std),
             status=result.status,
-            line1_status=statuses[0] if len(statuses) > 0 else None,
-            line2_status=statuses[1] if len(statuses) > 1 else None,
-            line3_status=statuses[2] if len(statuses) > 2 else None,
+            line1_status=s1,
+            line2_status=s2,
+            line3_status=s3,
         )
 
     @classmethod

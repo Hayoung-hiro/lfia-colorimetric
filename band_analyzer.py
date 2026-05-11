@@ -24,21 +24,28 @@ from kit_spec import KitSpec, LFIA_STANDARD
 # Data classes
 # ---------------------------------------------------------------------------
 
+# Line status values.  Priority for the overall composition:
+# MISSING > WIDE > WEAK > OK (see AnalysisResult.status).
+STATUS_OK = "OK"
+STATUS_WIDE = "WIDE"
+STATUS_WEAK = "WEAK"
+STATUS_MISSING = "MISSING"
+STATUS_PRIORITY = (STATUS_MISSING, STATUS_WIDE, STATUS_WEAK)
+
+
 @dataclass
 class LineRegion:
     """A detected line/band on the membrane.
 
-    ``status`` is mutated during validation (Step 2b) — starts as
-    ``"OK"`` when the line is first detected and is overwritten when
-    a downstream check (peak strength, central-band integrity) finds
-    the band insufficient.  Values: ``"OK"``, ``"WIDE"``, ``"WEAK"``,
-    ``"MISSING"``.
+    ``status`` is mutated during validation — starts as ``STATUS_OK``
+    on detection and is overwritten when a downstream check (peak
+    strength, central-band integrity) finds the band insufficient.
     """
     y_start: int
     y_end: int
     line_idx: int    # 0=top, 1=middle, 2=bottom
     label: str       # "Line1", "Line2", "Line3"
-    status: str = "OK"
+    status: str = STATUS_OK
 
 
 @dataclass
@@ -70,18 +77,17 @@ class AnalysisResult:
     def status(self) -> str:
         """Overall status — worst-priority across lines.
 
-        Priority: MISSING > WIDE > WEAK > OK.  Returned in the form
-        ``"L{i}+L{j}_<KIND>"`` listing every line that hit the worst
-        status (``"OK"`` if all lines are OK).
+        Returned in the form ``"L{i}+L{j}_<KIND>"`` listing every line
+        that hit the worst status (``STATUS_OK`` if all lines are OK).
         """
         statuses = self.line_statuses
-        for kind in ("MISSING", "WIDE", "WEAK"):
+        for kind in STATUS_PRIORITY:
             flagged = [
                 f"L{i + 1}" for i, s in enumerate(statuses) if s == kind
             ]
             if flagged:
                 return f"{'+'.join(flagged)}_{kind}"
-        return "OK"
+        return STATUS_OK
 
 
 # ---------------------------------------------------------------------------
@@ -189,11 +195,6 @@ def _smooth_profile(profile: np.ndarray, window: int = 11) -> np.ndarray:
     smoothed = np.convolve(padded, kernel, mode="valid")
     return smoothed[: len(profile)]
 
-
-# Physical priors moved to ``kit_spec.KitSpec`` (band_line_fracs,
-# band_gap_px_range, band_gap_ratio_range).  Measured on test_0508
-# (n=129): inter-band spacing CV under 5 % within a kit; absolute
-# Y positions vary slightly because of crop padding differences.
 
 # Maximum per-peak deviation from its expected position, as a
 # fraction of strip_height.  Necessary because spacing alone can be
@@ -399,7 +400,7 @@ def detect_lines(
         kit.band_gap_ratio_range,
     )
     found_peaks: list[int | None] = []
-    line_statuses: list[str] = ["OK", "OK", "OK"]
+    line_statuses: list[str] = [STATUS_OK, STATUS_OK, STATUS_OK]
 
     if triplet is not None:
         found_peaks = [triplet[0], triplet[1], triplet[2]]
@@ -412,15 +413,15 @@ def detect_lines(
             result = _peak_in_window(smoothed, center, narrow_r, accept_threshold)
             if result is not None:
                 found_peaks.append(result[0])
-                line_statuses[line_idx] = "WIDE"  # fallback path
+                line_statuses[line_idx] = STATUS_WIDE
                 continue
             result = _peak_in_window(smoothed, center, wide_r, accept_threshold)
             if result is not None:
                 found_peaks.append(result[0])
-                line_statuses[line_idx] = "WIDE"
+                line_statuses[line_idx] = STATUS_WIDE
             else:
                 found_peaks.append(None)
-                line_statuses[line_idx] = "MISSING"
+                line_statuses[line_idx] = STATUS_MISSING
 
     # Relative-chroma check: flag a line as WEAK when its peak is far
     # below the strongest peak's chroma (e.g. faded control line).
@@ -433,10 +434,10 @@ def detect_lines(
         for i, peak_y in enumerate(found_peaks):
             if peak_y is None:
                 continue
-            if line_statuses[i] != "OK":
+            if line_statuses[i] != STATUS_OK:
                 continue  # don't overwrite WIDE/MISSING with WEAK
             if float(smoothed[peak_y]) < weak_threshold:
-                line_statuses[i] = "WEAK"
+                line_statuses[i] = STATUS_WEAK
 
     # Width computation with global cap (Issue #3 — Line 3 shadow does
     # not inflate the band region; same-kit bands share the cassette-
@@ -574,7 +575,7 @@ def validate_central_band_integrity(
     """
     cx0, cx1 = _central_x_range(lab_image.shape[1])
     for ln in lines:
-        if ln.status == "MISSING":
+        if ln.status == STATUS_MISSING:
             continue
         cy0, cy1 = _central_y_range(ln)
         central_L = lab_image[cy0:cy1, cx0:cx1, 0]
@@ -584,7 +585,7 @@ def validate_central_band_integrity(
         col_L = central_L.mean(axis=0)
         L_spread = float(np.percentile(col_L, 90) - np.percentile(col_L, 10))
         if band_fraction < BAND_FRACTION_MIN and L_spread > L_SPREAD_MIN:
-            ln.status = "MISSING"
+            ln.status = STATUS_MISSING
 
 
 # ---------------------------------------------------------------------------
