@@ -13,7 +13,7 @@ DeltaE is calculated relative to Line 1 (no background region needed):
 
 import cv2
 import numpy as np
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from skimage.color import rgb2lab
 from scipy.signal import find_peaks, peak_widths
 
@@ -26,16 +26,29 @@ from kit_spec import KitSpec, LFIA_STANDARD
 
 @dataclass
 class LineRegion:
-    """A detected line/band on the membrane."""
+    """A detected line/band on the membrane.
+
+    ``status`` is mutated during validation (Step 2b) — starts as
+    ``"OK"`` when the line is first detected and is overwritten when
+    a downstream check (peak strength, central-band integrity) finds
+    the band insufficient.  Values: ``"OK"``, ``"WIDE"``, ``"WEAK"``,
+    ``"MISSING"``.
+    """
     y_start: int
     y_end: int
     line_idx: int    # 0=top, 1=middle, 2=bottom
     label: str       # "Line1", "Line2", "Line3"
+    status: str = "OK"
 
 
 @dataclass
 class AnalysisResult:
-    """Result of CIELAB analysis for one membrane."""
+    """Result of CIELAB analysis for one membrane.
+
+    ``status`` and ``line_statuses`` are derived from ``lines`` — a
+    LineRegion carries its own status, and the overall status is the
+    worst-priority value (MISSING > WIDE > WEAK > OK).
+    """
     line1_mean_lab: tuple[float, float, float]  # Mean L*, a*, b* of Line 1
     line2_mean_lab: tuple[float, float, float]
     line3_mean_lab: tuple[float, float, float]
@@ -43,12 +56,32 @@ class AnalysisResult:
     deltaE_line3_vs_line1: float    # DeltaE between Line 3 and Line 1
     deltaE_line2_vs_line1_std: float
     deltaE_line3_vs_line1_std: float
-    lines: list[LineRegion]         # 3 detected line regions
+    lines: list[LineRegion]         # 3 detected line regions (with per-line status)
     intensity_profile: np.ndarray   # Chroma profile for visualization
     deltaE_image: np.ndarray        # Per-pixel DeltaE map (vs Line 1)
     lab_image: np.ndarray           # Full LAB image
-    status: str = "OK"              # "OK" | "L{1,2,3}_MISSING" | "L{n}_WIDE"
-    line_statuses: list[str] = field(default_factory=list)  # per-line status
+
+    @property
+    def line_statuses(self) -> list[str]:
+        """Per-line status as parallel list (derived from ``lines``)."""
+        return [ln.status for ln in self.lines]
+
+    @property
+    def status(self) -> str:
+        """Overall status — worst-priority across lines.
+
+        Priority: MISSING > WIDE > WEAK > OK.  Returned in the form
+        ``"L{i}+L{j}_<KIND>"`` listing every line that hit the worst
+        status (``"OK"`` if all lines are OK).
+        """
+        statuses = self.line_statuses
+        for kind in ("MISSING", "WIDE", "WEAK"):
+            flagged = [
+                f"L{i + 1}" for i, s in enumerate(statuses) if s == kind
+            ]
+            if flagged:
+                return f"{'+'.join(flagged)}_{kind}"
+        return "OK"
 
 
 # ---------------------------------------------------------------------------
@@ -306,7 +339,7 @@ def detect_lines(
     min_line_width_frac: float = 0.02,
     max_line_width_frac: float = 0.20,
     smooth_window: int | None = None,
-) -> tuple[list[LineRegion], list[str]]:
+) -> list[LineRegion]:
     """Detect 3 bands using physical position priors + cassette-median width.
 
     Algorithm:
@@ -322,18 +355,17 @@ def detect_lines(
          same physical band width; Line 3 shadow widening is capped).
       6. Missing bands fall back to a placeholder LineRegion centered on
          the expected position so downstream code is type-stable, but
-         the per-line status reflects the failure.
+         the per-line ``status`` reflects the failure.
 
     Returns
     -------
-    lines : list[LineRegion]
+    list[LineRegion]
         Three LineRegion entries (Line1, Line2, Line3) in top-to-bottom
-        order.  For a missing band the region is centred on the expected
-        position and sized with the cassette-median width.
-    line_statuses : list[str]
-        Per-line status: ``"OK"`` (found in narrow window), ``"WIDE"``
-        (found in wide fallback window), or ``"MISSING"`` (no strong
-        peak in either window).
+        order.  Each carries its own ``status``: ``"OK"`` (narrow window),
+        ``"WIDE"`` (wide fallback), ``"WEAK"`` (chroma below relative
+        threshold), or ``"MISSING"`` (no strong peak).  Downstream
+        validators (``validate_central_band_integrity``) may overwrite
+        the status in place.
     """
     if smooth_window is None:
         smooth_window = max(5, int(strip_height * 0.015) | 1)
@@ -435,9 +467,10 @@ def detect_lines(
         y_end = min(strip_height - 1, y_center + target_hw)
         lines.append(LineRegion(
             y_start=y_start, y_end=y_end, line_idx=i, label=labels[i],
+            status=line_statuses[i],
         ))
 
-    return lines, line_statuses
+    return lines
 
 
 # ---------------------------------------------------------------------------
@@ -520,6 +553,41 @@ def calculate_deltaE_vs_reference(
 
 
 # ---------------------------------------------------------------------------
+# Step 2b - Central-band integrity validation
+# ---------------------------------------------------------------------------
+
+def validate_central_band_integrity(
+    lines: list[LineRegion],
+    lab_image: np.ndarray,
+) -> None:
+    """Mutate ``lines[i].status`` to ``"MISSING"`` when the central
+    rectangle (where Lab is averaged) is dominated by bright non-band
+    pixels.
+
+    Peak detection alone can pass a "broken" band whose chroma survives
+    only at the row's left/right edges — edge chroma drags the row mean
+    above threshold, but the central rectangle is empty and the reported
+    DeltaE is invalid.  See the L_BAND_MAX / BAND_FRACTION_MIN /
+    L_SPREAD_MIN docs for threshold derivation.
+
+    Idempotent: lines already marked MISSING are left alone.
+    """
+    cx0, cx1 = _central_x_range(lab_image.shape[1])
+    for ln in lines:
+        if ln.status == "MISSING":
+            continue
+        cy0, cy1 = _central_y_range(ln)
+        central_L = lab_image[cy0:cy1, cx0:cx1, 0]
+        if central_L.size == 0:
+            continue
+        band_fraction = float(np.mean(central_L < L_BAND_MAX))
+        col_L = central_L.mean(axis=0)
+        L_spread = float(np.percentile(col_L, 90) - np.percentile(col_L, 10))
+        if band_fraction < BAND_FRACTION_MIN and L_spread > L_SPREAD_MIN:
+            ln.status = "MISSING"
+
+
+# ---------------------------------------------------------------------------
 # Full pipeline
 # ---------------------------------------------------------------------------
 
@@ -531,7 +599,8 @@ def analyze_membrane(
 
     Combines:
         1. Compute chroma profile + LAB image (single conversion)
-        2. Detect 3 colored lines
+        2. Detect 3 colored lines (peak detection + per-line status)
+        2b. Central-band integrity validation (broken-band recheck)
         3. Calculate DeltaE vs Line 1 (reference)
 
     Parameters
@@ -548,7 +617,8 @@ def analyze_membrane(
     -------
     AnalysisResult
         Dataclass containing per-line mean LAB, DeltaE values, detected
-        lines, the chroma profile, the DeltaE image, and the LAB image.
+        lines (with per-line status), the chroma profile, the DeltaE
+        image, and the LAB image.  Overall ``status`` is derived.
     """
     strip_height = membrane_rgb.shape[0]
 
@@ -556,26 +626,12 @@ def analyze_membrane(
     profile, lab_image = compute_chroma_profile(membrane_rgb)
 
     # Step 2: detect 3 lines (position-prior search, cassette-median width)
-    lines, line_statuses = detect_lines(profile, strip_height, kit=kit)
+    lines = detect_lines(profile, strip_height, kit=kit)
 
-    # Step 2b: central-band integrity — peak detection alone passes
-    # a "broken" band whose chroma survives only at the row's edges,
-    # because edge chroma drags the row mean above threshold.  The
-    # central rectangle (where Lab is sampled) is then dominated by
-    # bright non-band pixels and the reported DeltaE is invalid.
-    cx0, cx1 = _central_x_range(membrane_rgb.shape[1])
-    for i, ln in enumerate(lines):
-        if line_statuses[i] == "MISSING":
-            continue
-        cy0, cy1 = _central_y_range(ln)
-        central_L = lab_image[cy0:cy1, cx0:cx1, 0]
-        if central_L.size == 0:
-            continue
-        band_fraction = float(np.mean(central_L < L_BAND_MAX))
-        col_L = central_L.mean(axis=0)
-        L_spread = float(np.percentile(col_L, 90) - np.percentile(col_L, 10))
-        if band_fraction < BAND_FRACTION_MIN and L_spread > L_SPREAD_MIN:
-            line_statuses[i] = "MISSING"
+    # Step 2b: central-band integrity (overrides per-line status when
+    # the central rectangle reveals a broken band hidden behind a
+    # row-mean-elevated peak).
+    validate_central_band_integrity(lines, lab_image)
 
     # Step 3: DeltaE vs Line 1 (reuses LAB -- no second conversion)
     (
@@ -599,22 +655,6 @@ def analyze_membrane(
             float(np.mean(patch[:, :, 2])),
         )
 
-    # Overall status: worst per-line status governs.
-    # Priority: MISSING > WIDE > WEAK > OK
-    def _flagged(target: str) -> list[str]:
-        return [
-            f"L{i + 1}" for i, s in enumerate(line_statuses) if s == target
-        ]
-
-    if any(s == "MISSING" for s in line_statuses):
-        status = f"{'+'.join(_flagged('MISSING'))}_MISSING"
-    elif any(s == "WIDE" for s in line_statuses):
-        status = f"{'+'.join(_flagged('WIDE'))}_WIDE"
-    elif any(s == "WEAK" for s in line_statuses):
-        status = f"{'+'.join(_flagged('WEAK'))}_WEAK"
-    else:
-        status = "OK"
-
     return AnalysisResult(
         line1_mean_lab=_mean_lab(lines[0]),
         line2_mean_lab=_mean_lab(lines[1]),
@@ -627,6 +667,4 @@ def analyze_membrane(
         intensity_profile=profile,
         deltaE_image=deltaE_image,
         lab_image=lab_image,
-        status=status,
-        line_statuses=line_statuses,
     )
