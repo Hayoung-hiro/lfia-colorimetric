@@ -10,6 +10,7 @@ Automated CIELAB color space analysis pipeline for Lateral Flow Immunoassay (LFI
 | File | Description |
 |------|-------------|
 | `main.py` | CLI entry point — orchestrates the full pipeline: image discovery, per-file analysis, CSV/visualization output |
+| `kit_spec.py` | KitSpec dataclass and the default LFIA_STANDARD instance — kit-physical fractions shared by strip_detector and band_analyzer (frozen + named + dataclasses.replace pattern). See `docs/cassette_detection_design.md` §9 |
 | `strip_detector.py` | Anchor-based cassette detection (hypothesize-and-verify). Pink membrane is the primary anchor; S-well and white outline serve as fallbacks. Membrane is cropped via fixed physical-ratio fractions inside the verified cassette |
 | `band_analyzer.py` | CIELAB analysis module — chroma profile computation, spacing-aware 3-line peak detection (scipy), DeltaE calculation vs reference Line 1 |
 | `visualizer.py` | Visualization module — 4-panel per-membrane analysis plots, summary bar chart, debug cassette overlay, CSV export |

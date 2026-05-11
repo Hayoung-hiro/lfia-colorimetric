@@ -24,31 +24,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from scipy.signal import find_peaks
 
+from kit_spec import KitSpec, LFIA_STANDARD
 
-# ============================================================
-# Physical ratios (cassette H = 1.0)
-# Calibrated empirically from r2b4_15min single-cassette ground truth
-# (cassette 210w × 485h, pink 46w × 279h at y-offset 148).
-# ============================================================
-CASSETTE_W_OVER_H = 1.0 / 2.30         # portrait, W ≈ 0.435·H
 
-# Membrane crop covers the band region with margin.  Calibrated to
-# match the absolute pixel positions used by the original (successful)
-# detect_cassettes + 0.30~0.62-of-749h-bbox crop, translated to the
-# physically-correct 485h cassette bbox.
-MEMBRANE_TOP_FRAC = 0.45
-MEMBRANE_BOT_FRAC = 0.95
-MEMBRANE_X_PAD_FRAC = 0.15
-
-# Pink (visible membrane) location within cassette
-PINK_CENTER_FRAC = 0.59                # pink y-center ≈ 0.59·cassette_H
-PINK_HEIGHT_FRAC = 0.58                # pink_h ≈ 0.58·cassette_H
-
-# S well position (bottom of cassette, in the last 12%)
-S_WELL_CENTER_FRAC = 0.93
-S_WELL_REGION_FRAC = 0.14
-S_WELL_X_LO = 0.20
-S_WELL_X_HI = 0.80
+# Kit-physical fractions (cassette geometry, pink/S-well position,
+# membrane crop fractions) live in ``kit_spec.KitSpec``.  Top-level
+# functions accept ``kit=LFIA_STANDARD`` and pass the relevant fields
+# down to helpers.
 
 # ============================================================
 # HSV thresholds
@@ -302,19 +284,23 @@ def find_white_outlines(image_bgr: np.ndarray) -> list[tuple]:
 # ============================================================
 
 def expand_to_cassette_from_pink(
-    pink: Anchor, image_shape: tuple,
+    pink: Anchor,
+    image_shape: tuple,
+    pink_y_center_frac: float,
+    pink_height_frac: float,
+    cassette_w_over_h: float,
 ) -> tuple:
     """From a pink anchor, derive the cassette bbox via fixed ratios."""
     px, py, pw, ph = pink.bbox
     H, W = image_shape[:2]
 
-    cassette_h = int(ph / PINK_HEIGHT_FRAC)
-    cassette_w = int(cassette_h * CASSETTE_W_OVER_H)
+    cassette_h = int(ph / pink_height_frac)
+    cassette_w = int(cassette_h * cassette_w_over_h)
 
     pink_cx = px + pw / 2.0
     pink_cy = py + ph / 2.0
     cassette_cx = pink_cx
-    cassette_cy = pink_cy + (0.5 - PINK_CENTER_FRAC) * cassette_h
+    cassette_cy = pink_cy + (0.5 - pink_y_center_frac) * cassette_h
 
     x = int(round(cassette_cx - cassette_w / 2.0))
     y = int(round(cassette_cy - cassette_h / 2.0))
@@ -365,6 +351,9 @@ def verify_cassette_structure(
     bbox: tuple,
     primary: Anchor,
     all_pink_anchors: list[Anchor],
+    s_well_y_center_frac: float,
+    s_well_region_frac: float,
+    s_well_x_range: tuple[float, float],
 ) -> tuple[float, dict]:
     """Score how well the hypothesized cassette bbox matches the expected
     landmark constellation. Returns (score, landmarks_dict)."""
@@ -396,10 +385,10 @@ def verify_cassette_structure(
             landmarks["band_structure"] = True
 
     # 2. S-well below the membrane
-    below_y0 = cy + int(ch * (S_WELL_CENTER_FRAC - S_WELL_REGION_FRAC / 2))
-    below_y1 = cy + int(ch * (S_WELL_CENTER_FRAC + S_WELL_REGION_FRAC / 2))
-    below_x0 = cx + int(cw * S_WELL_X_LO)
-    below_x1 = cx + int(cw * S_WELL_X_HI)
+    below_y0 = cy + int(ch * (s_well_y_center_frac - s_well_region_frac / 2))
+    below_y1 = cy + int(ch * (s_well_y_center_frac + s_well_region_frac / 2))
+    below_x0 = cx + int(cw * s_well_x_range[0])
+    below_x1 = cx + int(cw * s_well_x_range[1])
     s_wells = find_dark_holes(
         image_bgr, S_WELL_AREA_RANGE, S_WELL_ASPECT_RANGE,
         region=(below_x0, below_y0, below_x1, below_y1),
@@ -480,7 +469,9 @@ def _deduplicate(
 
 
 def detect_cassettes(
-    image_bgr: np.ndarray, n_cassettes: int = 3,
+    image_bgr: np.ndarray,
+    n_cassettes: int = 3,
+    kit: KitSpec = LFIA_STANDARD,
 ) -> list[CassetteDetection]:
     """Main cassette detection — anchor-based hypothesize-and-verify."""
     H, W = image_bgr.shape[:2]
@@ -491,9 +482,17 @@ def detect_cassettes(
     # ── Step 2: hypothesize + verify each pink anchor ──
     candidates: list[CassetteDetection] = []
     for pink in pink_anchors:
-        bbox = expand_to_cassette_from_pink(pink, image_bgr.shape)
+        bbox = expand_to_cassette_from_pink(
+            pink, image_bgr.shape,
+            kit.pink_y_center_frac,
+            kit.pink_height_frac,
+            kit.cassette_w_over_h,
+        )
         score, landmarks = verify_cassette_structure(
             image_bgr, bbox, pink, pink_anchors,
+            kit.s_well_y_center_frac,
+            kit.s_well_region_frac,
+            kit.s_well_x_range,
         )
         if score >= ACCEPT_THRESHOLD:
             confidence = "high" if score >= HIGH_CONFIDENCE else "low"
@@ -568,7 +567,11 @@ def detect_cassettes(
     return selected[:n_cassettes]
 
 
-def crop_membrane_window(cassette_bgr: np.ndarray) -> np.ndarray:
+def crop_membrane_window(
+    cassette_bgr: np.ndarray,
+    membrane_y_frac: tuple[float, float],
+    membrane_x_pad_frac: float,
+) -> np.ndarray:
     """Fixed-fraction membrane crop within a cassette bbox.
 
     Used as the FALLBACK path when the cassette was detected via S-well
@@ -577,9 +580,9 @@ def crop_membrane_window(cassette_bgr: np.ndarray) -> np.ndarray:
     tighter, label-free crop and is preferred.
     """
     h, w = cassette_bgr.shape[:2]
-    y_top = int(h * MEMBRANE_TOP_FRAC)
-    y_bot = int(h * MEMBRANE_BOT_FRAC)
-    pad_x = int(w * MEMBRANE_X_PAD_FRAC)
+    y_top = int(h * membrane_y_frac[0])
+    y_bot = int(h * membrane_y_frac[1])
+    pad_x = int(w * membrane_x_pad_frac)
     return cassette_bgr[y_top:y_bot, pad_x:w - pad_x].copy()
 
 
@@ -632,6 +635,7 @@ def process_tif(
     image_path: str,
     n_cassettes: int = 3,
     debug_dir: str | Path | None = None,
+    kit: KitSpec = LFIA_STANDARD,
 ) -> list[MembraneROI]:
     """Main pipeline entry point: load image, detect cassettes, crop membranes."""
     path = Path(image_path)
@@ -649,7 +653,7 @@ def process_tif(
                 f"Failed to load image: {image_path} ({exc})",
             ) from exc
 
-    detections = detect_cassettes(image, n_cassettes=n_cassettes)
+    detections = detect_cassettes(image, n_cassettes=n_cassettes, kit=kit)
 
     rois: list[MembraneROI] = []
     for idx, det in enumerate(detections):
@@ -665,7 +669,9 @@ def process_tif(
             cassette_bgr = image[cy:cy + ch, cx:cx + cw]
             if cassette_bgr.size == 0:
                 continue
-            membrane_bgr = crop_membrane_window(cassette_bgr)
+            membrane_bgr = crop_membrane_window(
+                cassette_bgr, kit.membrane_y_frac, kit.membrane_x_pad_frac,
+            )
         if membrane_bgr.size == 0:
             continue
 
@@ -678,7 +684,7 @@ def process_tif(
         ))
 
     if debug_dir is not None:
-        visualize_detection(image, detections, debug_dir, path.stem)
+        visualize_detection(image, detections, debug_dir, path.stem, kit=kit)
 
     return rois
 
@@ -692,6 +698,7 @@ def visualize_detection(
     detections: list[CassetteDetection],
     save_dir: str | Path,
     stem: str,
+    kit: KitSpec = LFIA_STANDARD,
 ) -> None:
     """Render an overlay PNG with cassette bboxes, membrane crops, and
     landmark positions."""
@@ -729,10 +736,10 @@ def visualize_detection(
             my0 = py + skip_top
             my1 = py + ph
         else:
-            my0 = y + int(h * MEMBRANE_TOP_FRAC)
-            my1 = y + int(h * MEMBRANE_BOT_FRAC)
-            mx0 = x + int(w * MEMBRANE_X_PAD_FRAC)
-            mx1 = x + w - int(w * MEMBRANE_X_PAD_FRAC)
+            my0 = y + int(h * kit.membrane_y_frac[0])
+            my1 = y + int(h * kit.membrane_y_frac[1])
+            mx0 = x + int(w * kit.membrane_x_pad_frac)
+            mx1 = x + w - int(w * kit.membrane_x_pad_frac)
         membrane_rect = patches.Rectangle(
             (mx0, my0), mx1 - mx0, my1 - my0, linewidth=1.5,
             edgecolor="cyan", facecolor="none", linestyle="--",
@@ -781,7 +788,9 @@ def visualize_detection(
             cassette_bgr = image_bgr[y:y + h, x:x + w]
             if cassette_bgr.size == 0:
                 continue
-            membrane_bgr = crop_membrane_window(cassette_bgr)
+            membrane_bgr = crop_membrane_window(
+                cassette_bgr, kit.membrane_y_frac, kit.membrane_x_pad_frac,
+            )
         if membrane_bgr.size == 0:
             continue
         cv2.imwrite(

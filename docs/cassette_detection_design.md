@@ -336,5 +336,61 @@ cassette가 아님. test 폴더의 4건 → 0건으로 감소.
 ## 8. 미해결 / 향후 작업
 
 - **T2 (anchor 기반 회전 보정)**: ±10° 이상 기울기가 빈번하면 추가
-- **카세트 모델 다변화**: 현재 single-model 가정. 다른 제조사 추가 시 fraction 상수 calibration 필요
+- **카세트 모델 다변화**: 현재 single-model 가정. 다른 제조사 추가 시 KitSpec 신규 instance 정의 (§9)
 - **3 hole의 물리적 용도**: 박사도 미상. 다른 카세트 모델에서 패턴 변형 가능성 있음
+
+## 9. Kit Specification (2026-05-11)
+
+한 LFIA 카세트 모델의 **순수 물리 비율 (A 그룹)**을 단일 frozen
+dataclass에 묶어, 다른 kit 모델 지원이나 일시 calibration이 한 곳에서
+이루어지도록 정리. 이전엔 동일한 물리 사실이 `strip_detector.py`와
+`band_analyzer.py` 두 모듈에 분산되어 있었음 (어디를 수정해야 하는지
+모호).
+
+### 9-1. 포함 범위
+
+A 그룹 11개 필드만 포함 (`kit_spec.KitSpec`):
+
+| 필드 | 의미 |
+|------|------|
+| `cassette_w_over_h` | 카세트 외곽 W/H |
+| `membrane_y_frac` | (top, bot) — fallback fixed-fraction membrane crop |
+| `membrane_x_pad_frac` | membrane crop horizontal padding |
+| `pink_y_center_frac`, `pink_height_frac` | pink anchor 위치 |
+| `s_well_y_center_frac`, `s_well_region_frac`, `s_well_x_range` | S-well 검색 영역 |
+| `band_line_fracs` | (L1, L2, L3) y-fraction (membrane H 기준) |
+| `band_gap_px_range`, `band_gap_ratio_range` | spacing 검증 범위 |
+
+**제외 범위** (각 모듈에 유지):
+- HSV 색역/조명 threshold (카메라·조명 의존)
+- 픽셀-단위 size filter (`PINK_W_RANGE` 등; 해상도 의존)
+- Algorithm robustness (`PEAK_STRENGTH_FRAC`, `BAND_FRACTION_MIN` 등)
+- Verification scoring (`ACCEPT_THRESHOLD`, `PENALTY_*`)
+
+### 9-2. Swap 패턴 — frozen + named + replace
+
+```python
+from kit_spec import LFIA_STANDARD, KitSpec
+from dataclasses import replace
+
+# 기본 사용
+rois = process_tif(image, kit=LFIA_STANDARD)
+
+# 일시 calibration
+kit_b = replace(LFIA_STANDARD, pink_y_center_frac=0.62)
+rois = process_tif(image, kit=kit_b)
+
+# 새 카세트 모델
+NEW_KIT = KitSpec(cassette_w_over_h=1/2.50, ...)
+```
+
+### 9-3. Function signature 영향
+
+`kit` parameter는 top-level public 함수만 받음 (helper는 개별
+field 받음 — signature가 깔끔해짐):
+
+- `strip_detector.process_tif(..., kit=LFIA_STANDARD)`
+- `strip_detector.detect_cassettes(..., kit=LFIA_STANDARD)`
+- `strip_detector.visualize_detection(..., kit=LFIA_STANDARD)`
+- `band_analyzer.analyze_membrane(..., kit=LFIA_STANDARD)`
+- `band_analyzer.detect_lines(..., kit=LFIA_STANDARD)`

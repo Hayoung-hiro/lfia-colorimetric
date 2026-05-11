@@ -23,6 +23,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from PIL import Image
 
+from kit_spec import LFIA_STANDARD
 from strip_detector import process_tif, MembraneROI
 from band_analyzer import analyze_membrane, AnalysisResult
 from visualizer import (
@@ -47,7 +48,7 @@ def analyze_file(
     print(f"Processing: {Path(image_path).name}")
     print(f"{'='*60}")
 
-    rois = process_tif(image_path, n_cassettes=n_cassettes)
+    rois = process_tif(image_path, n_cassettes=n_cassettes, kit=LFIA_STANDARD)
     n_found = max((r.cassette_idx for r in rois), default=-1) + 1
     print(f"  Found {len(rois)} membrane(s) from {n_found} cassette(s)")
 
@@ -57,7 +58,7 @@ def analyze_file(
         print(f"  Analyzing {label}...", end=" ")
 
         try:
-            analysis: AnalysisResult = analyze_membrane(roi.image)
+            analysis: AnalysisResult = analyze_membrane(roi.image, kit=LFIA_STANDARD)
 
             l1_L, l1_a, l1_b = analysis.line1_mean_lab
             l2_L, l2_a, l2_b = analysis.line2_mean_lab

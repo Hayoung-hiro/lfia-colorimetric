@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from skimage.color import rgb2lab
 from scipy.signal import find_peaks, peak_widths
 
+from kit_spec import KitSpec, LFIA_STANDARD
+
 
 # ---------------------------------------------------------------------------
 # Data classes
@@ -155,16 +157,10 @@ def _smooth_profile(profile: np.ndarray, window: int = 11) -> np.ndarray:
     return smoothed[: len(profile)]
 
 
-# Physical priors (measured from test_0508, n=129)
-# -------------------------------------------------
-# The inter-band spacing in pixels is set by the kit and is far more
-# stable than absolute Y position fractions: gap12_frac mean 0.222,
-# std 0.008; gap23_frac mean 0.203, std 0.009 — i.e. *relative*
-# spacing has CV under 5 %, while *absolute* positions vary because
-# the crop sometimes has extra padding at top/bottom.
-EXPECTED_LINE_FRACS = (0.27, 0.49, 0.70)   # absolute position priors
-EXPECTED_GAP_PX_RANGE = (35, 50)            # inter-band gap in pixels
-EXPECTED_GAP_RATIO_RANGE = (0.7, 1.4)       # gap12 / gap23
+# Physical priors moved to ``kit_spec.KitSpec`` (band_line_fracs,
+# band_gap_px_range, band_gap_ratio_range).  Measured on test_0508
+# (n=129): inter-band spacing CV under 5 % within a kit; absolute
+# Y positions vary slightly because of crop padding differences.
 
 # Maximum per-peak deviation from its expected position, as a
 # fraction of strip_height.  Necessary because spacing alone can be
@@ -238,10 +234,15 @@ def _peak_in_window(
 
 
 def _select_triplet_by_spacing(
-    peaks: np.ndarray, signal: np.ndarray, strip_h: int,
+    peaks: np.ndarray,
+    signal: np.ndarray,
+    strip_h: int,
+    band_line_fracs: tuple[float, float, float],
+    band_gap_px_range: tuple[int, int],
+    band_gap_ratio_range: tuple[float, float],
 ) -> tuple[int, int, int] | None:
     """Find the triplet of peaks satisfying both *spacing* (inter-peak
-    gaps inside ``EXPECTED_GAP_PX_RANGE`` with plausible ratio) and
+    gaps inside ``band_gap_px_range`` with plausible ratio) and
     *position* (each peak within ``MAX_POSITION_DEV_FRAC`` of its
     expected fraction of ``strip_h``).  Among qualifying triplets the
     one with the highest chroma sum wins.
@@ -256,10 +257,10 @@ def _select_triplet_by_spacing(
     if len(peaks) < 3:
         return None
     sorted_peaks = np.sort(peaks).astype(int)
-    gap_min, gap_max = EXPECTED_GAP_PX_RANGE
-    ratio_min, ratio_max = EXPECTED_GAP_RATIO_RANGE
+    gap_min, gap_max = band_gap_px_range
+    ratio_min, ratio_max = band_gap_ratio_range
 
-    expected = [int(f * strip_h) for f in EXPECTED_LINE_FRACS]
+    expected = [int(f * strip_h) for f in band_line_fracs]
     max_dev = int(strip_h * MAX_POSITION_DEV_FRAC)
 
     best: tuple[int, int, int] | None = None
@@ -301,6 +302,7 @@ def detect_lines(
     profile: np.ndarray,
     strip_height: int,
     *,
+    kit: KitSpec = LFIA_STANDARD,
     min_line_width_frac: float = 0.02,
     max_line_width_frac: float = 0.20,
     smooth_window: int | None = None,
@@ -358,7 +360,12 @@ def detect_lines(
     peaks = peaks_raw[smoothed[peaks_raw] >= accept_threshold]
 
     # Step B — spacing + position based triplet selection (preferred)
-    triplet = _select_triplet_by_spacing(peaks, smoothed, strip_height)
+    triplet = _select_triplet_by_spacing(
+        peaks, smoothed, strip_height,
+        kit.band_line_fracs,
+        kit.band_gap_px_range,
+        kit.band_gap_ratio_range,
+    )
     found_peaks: list[int | None] = []
     line_statuses: list[str] = ["OK", "OK", "OK"]
 
@@ -368,7 +375,7 @@ def detect_lines(
         # Step C — position-prior fallback when spacing selection fails
         narrow_r = int(strip_height * SEARCH_WINDOW_FRAC)
         wide_r = int(strip_height * SEARCH_WINDOW_WIDE_FRAC)
-        for line_idx, frac in enumerate(EXPECTED_LINE_FRACS):
+        for line_idx, frac in enumerate(kit.band_line_fracs):
             center = int(frac * strip_height)
             result = _peak_in_window(smoothed, center, narrow_r, accept_threshold)
             if result is not None:
@@ -422,7 +429,7 @@ def detect_lines(
     for i, peak_y in enumerate(found_peaks):
         y_center = (
             peak_y if peak_y is not None
-            else int(EXPECTED_LINE_FRACS[i] * strip_height)
+            else int(kit.band_line_fracs[i] * strip_height)
         )
         y_start = max(0, y_center - target_hw)
         y_end = min(strip_height - 1, y_center + target_hw)
@@ -516,7 +523,10 @@ def calculate_deltaE_vs_reference(
 # Full pipeline
 # ---------------------------------------------------------------------------
 
-def analyze_membrane(membrane_rgb: np.ndarray) -> AnalysisResult:
+def analyze_membrane(
+    membrane_rgb: np.ndarray,
+    kit: KitSpec = LFIA_STANDARD,
+) -> AnalysisResult:
     """Full analysis pipeline for a single membrane.
 
     Combines:
@@ -530,6 +540,9 @@ def analyze_membrane(membrane_rgb: np.ndarray) -> AnalysisResult:
         Cropped membrane image, shape (H, W, 3). The membrane must be
         oriented with Line 1 (reference) near the top and Line 3 near
         the bottom.
+    kit : KitSpec
+        Kit-physical specification (band positions, gap ranges).
+        Defaults to ``LFIA_STANDARD``.
 
     Returns
     -------
@@ -543,7 +556,7 @@ def analyze_membrane(membrane_rgb: np.ndarray) -> AnalysisResult:
     profile, lab_image = compute_chroma_profile(membrane_rgb)
 
     # Step 2: detect 3 lines (position-prior search, cassette-median width)
-    lines, line_statuses = detect_lines(profile, strip_height)
+    lines, line_statuses = detect_lines(profile, strip_height, kit=kit)
 
     # Step 2b: central-band integrity — peak detection alone passes
     # a "broken" band whose chroma survives only at the row's edges,
