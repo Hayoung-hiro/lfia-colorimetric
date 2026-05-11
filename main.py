@@ -26,6 +26,7 @@ from PIL import Image
 from kit_spec import LFIA_STANDARD
 from strip_detector import process_tif, MembraneROI
 from band_analyzer import analyze_membrane, AnalysisResult
+from result_schema import AnalysisRecord
 from visualizer import (
     plot_membrane_analysis,
     plot_summary_table,
@@ -42,7 +43,7 @@ def analyze_file(
     image_path: str,
     output_dir: Path,
     n_cassettes: int = 3,
-) -> list[dict]:
+) -> list[AnalysisRecord]:
     """Process a single image through the full pipeline."""
     print(f"\n{'='*60}")
     print(f"Processing: {Path(image_path).name}")
@@ -52,33 +53,28 @@ def analyze_file(
     n_found = max((r.cassette_idx for r in rois), default=-1) + 1
     print(f"  Found {len(rois)} membrane(s) from {n_found} cassette(s)")
 
-    results = []
+    records: list[AnalysisRecord] = []
     for roi in rois:
         label = make_membrane_label(roi)
         print(f"  Analyzing {label}...", end=" ")
 
+        det = roi.detection
+        anchor_type = det.anchor_type if det else None
+        confidence = det.confidence if det else None
+        cassette_score = round(det.score, 2) if det else None
+
         try:
             analysis: AnalysisResult = analyze_membrane(roi.image, kit=LFIA_STANDARD)
-
-            l1_L, l1_a, l1_b = analysis.line1_mean_lab
-            l2_L, l2_a, l2_b = analysis.line2_mean_lab
-            l3_L, l3_a, l3_b = analysis.line3_mean_lab
-
-            result = {
-                "source_file":       roi.source_file,
-                "cassette_idx":      roi.cassette_idx,
-                "membrane_label":    label,
-                "line1_L": round(l1_L, 4), "line1_a": round(l1_a, 4), "line1_b": round(l1_b, 4),
-                "line2_L": round(l2_L, 4), "line2_a": round(l2_a, 4), "line2_b": round(l2_b, 4),
-                "line3_L": round(l3_L, 4), "line3_a": round(l3_a, 4), "line3_b": round(l3_b, 4),
-                "deltaE_L2vsL1":     round(analysis.deltaE_line2_vs_line1, 4),
-                "deltaE_L2vsL1_std": round(analysis.deltaE_line2_vs_line1_std, 4),
-                "deltaE_L3vsL1":     round(analysis.deltaE_line3_vs_line1, 4),
-                "deltaE_L3vsL1_std": round(analysis.deltaE_line3_vs_line1_std, 4),
-                "status":            analysis.status,
-                "line_statuses":     "|".join(analysis.line_statuses),
-            }
-            results.append(result)
+            record = AnalysisRecord.from_result(
+                analysis,
+                source_file=roi.source_file,
+                cassette_idx=roi.cassette_idx,
+                membrane_label=label,
+                anchor_type=anchor_type,
+                confidence=confidence,
+                cassette_score=cassette_score,
+            )
+            records.append(record)
 
             print(
                 f"dE(L2vsL1)={analysis.deltaE_line2_vs_line1:.2f}, "
@@ -104,19 +100,17 @@ def analyze_file(
         except Exception as e:
             print(f"FAILED: {e}")
             traceback.print_exc()
-            results.append({
-                "source_file": roi.source_file,
-                "cassette_idx": roi.cassette_idx,
-                "membrane_label": label,
-                "line1_L": None, "line1_a": None, "line1_b": None,
-                "line2_L": None, "line2_a": None, "line2_b": None,
-                "line3_L": None, "line3_a": None, "line3_b": None,
-                "deltaE_L2vsL1": None, "deltaE_L2vsL1_std": None,
-                "deltaE_L3vsL1": None, "deltaE_L3vsL1_std": None,
-                "error": str(e),
-            })
+            records.append(AnalysisRecord.from_error(
+                e,
+                source_file=roi.source_file,
+                cassette_idx=roi.cassette_idx,
+                membrane_label=label,
+                anchor_type=anchor_type,
+                confidence=confidence,
+                cassette_score=cassette_score,
+            ))
 
-    return results
+    return records
 
 
 def find_images(input_dir: Path) -> list[Path]:
@@ -184,7 +178,7 @@ def main():
         )
         all_results.extend(results)
 
-    valid_results = [r for r in all_results if r.get("deltaE_L2vsL1") is not None]
+    valid_results = [r for r in all_results if r.is_valid]
 
     if valid_results:
         print(f"\n{'='*60}")
@@ -211,9 +205,9 @@ def main():
         print(f"\n  --- DeltaE Summary ---")
         for r in valid_results:
             print(
-                f"  {r['membrane_label']:>20s}  "
-                f"dE(L2vsL1)={r['deltaE_L2vsL1']:6.3f}  "
-                f"dE(L3vsL1)={r['deltaE_L3vsL1']:6.3f}"
+                f"  {r.membrane_label:>20s}  "
+                f"dE(L2vsL1)={r.deltaE_L2vsL1:6.3f}  "
+                f"dE(L3vsL1)={r.deltaE_L3vsL1:6.3f}"
             )
 
     return all_results

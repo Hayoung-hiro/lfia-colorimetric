@@ -199,18 +199,19 @@ def plot_summary_table(results: list, save_path: str = None):
 
     Parameters
     ----------
-    results : list[dict]
-        Each dict must contain:
-        ``membrane_label``, ``deltaE_L2vsL1``, ``deltaE_L3vsL1``.
+    results : list[AnalysisRecord]
+        Each record must have ``membrane_label``, ``deltaE_L2vsL1``,
+        and ``deltaE_L3vsL1`` populated (typically a list filtered by
+        ``record.is_valid``).
     save_path : str, optional
         Output PNG path.
     """
     if not results:
         raise ValueError("results list is empty.")
 
-    labels = [r.get("membrane_label", "unknown") for r in results]
-    l2_vals = [r["deltaE_L2vsL1"] for r in results]
-    l3_vals = [r["deltaE_L3vsL1"] for r in results]
+    labels = [r.membrane_label for r in results]
+    l2_vals = [r.deltaE_L2vsL1 for r in results]
+    l3_vals = [r.deltaE_L3vsL1 for r in results]
 
     x = np.arange(len(labels))
     width = 0.35
@@ -317,43 +318,23 @@ def save_results_csv(results: list, save_path: str):
 
     Parameters
     ----------
-    results : list[dict]
-        Each dict should contain:
-        ``source_file``, ``cassette_idx``, ``membrane_label``,
-        ``line1_L``, ``line1_a``, ``line1_b``,
-        ``line2_L``, ``line2_a``, ``line2_b``,
-        ``line3_L``, ``line3_a``, ``line3_b``,
-        ``deltaE_L2vsL1``, ``deltaE_L2vsL1_std``,
-        ``deltaE_L3vsL1``, ``deltaE_L3vsL1_std``.
+    results : list[AnalysisRecord]
+        Records produced by ``AnalysisRecord.from_result`` /
+        ``AnalysisRecord.from_error``.  Column order follows the
+        dataclass field declaration; ``None`` values become empty
+        strings in the CSV.
     save_path : str
         Destination CSV path (parent directories are created if missing).
     """
-    columns = [
-        "source_file",
-        "cassette_idx",
-        "membrane_label",
-        "line1_L",
-        "line1_a",
-        "line1_b",
-        "line2_L",
-        "line2_a",
-        "line2_b",
-        "line3_L",
-        "line3_a",
-        "line3_b",
-        "deltaE_L2vsL1",
-        "deltaE_L2vsL1_std",
-        "deltaE_L3vsL1",
-        "deltaE_L3vsL1_std",
-        "status",
-        "line_statuses",
-    ]
+    from dataclasses import asdict, fields
+    from result_schema import AnalysisRecord
 
+    columns = [f.name for f in fields(AnalysisRecord)]
     Path(save_path).parent.mkdir(parents=True, exist_ok=True)
 
     with open(save_path, "w", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(fh, fieldnames=columns, extrasaction="ignore")
         writer.writeheader()
-        for row in results:
-            safe_row = {col: row.get(col, "") for col in columns}
-            writer.writerow(safe_row)
+        for record in results:
+            row = asdict(record)
+            writer.writerow({col: ("" if row[col] is None else row[col]) for col in columns})
