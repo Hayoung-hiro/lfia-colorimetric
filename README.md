@@ -54,6 +54,14 @@ output/
 └── results.csv           # Quantitative data (per-line LAB values + DeltaE)
 ```
 
+`results.csv` contains 24 columns grouped as: **identity** (file/cassette
+index), **cassette detection metadata** (anchor type / confidence /
+score), **per-line Lab values** (9 cols), **DeltaE results** (mean + std
+for L2-vs-L1 and L3-vs-L1), **band integrity status** (overall +
+per-line), and **error** (failure slot).  See
+[docs/csv_schema.md](docs/csv_schema.md) for the full column reference
+and R / pandas usage examples.
+
 ## Image preparation
 
 For best results:
@@ -64,10 +72,61 @@ For best results:
 
 ## Method
 
-- Color space: CIELAB (perceptually uniform)
-- Line detection: Chroma profile peak finding
-- DeltaE: Euclidean distance in LAB space, Line 1 as reference
-- Measurement region: Central 60% of each line (avoids edge artifacts)
+### Color space — CIELAB
+
+RGB is device-dependent and perceptually non-uniform — equal RGB
+distances do not correspond to equal visual differences.  CIELAB
+(CIE 1976 L\*a\*b\*) is *perceptually uniform*: the Euclidean distance
+between two Lab coordinates approximates the difference a human eye
+would actually perceive.
+
+- `L*` ∈ [0, 100]: lightness
+- `a*`: green ↔ red axis
+- `b*`: blue ↔ yellow axis
+
+### Line detection
+
+Chroma profile (`sqrt(a²+b²)`) peak finding with kit-physical
+spacing + position priors.  Each detected line carries a `status`:
+`OK` / `WIDE` / `WEAK` / `MISSING`.  A central-band integrity check
+flags bands whose chroma survives only at the row's edges (broken
+band, cassette physical defect) as `MISSING` even when peak detection
+nominally passed.
+
+### DeltaE — Line 1 as reference
+
+The LFIA cassette has a **control line** (Line 1) that stains at a
+fixed intensity independent of analyte concentration, plus two **test
+lines** (Lines 2, 3) whose stain scales with concentration.  We
+quantify each test line by its color *distance* from the control:
+
+$$\Delta E = \sqrt{(L^*_2 - L^*_1)^2 + (a^*_2 - a^*_1)^2 + (b^*_2 - b^*_1)^2}$$
+
+The control line acts as a natural normalization anchor: it absorbs
+per-image variation in illumination and camera exposure that would
+otherwise contaminate raw Lab comparisons across cassettes.  Choosing
+the control line over a background patch also removes the need to
+locate "blank membrane" — Line 1 is always present and well-defined
+by the kit geometry.
+
+The reported `deltaE_L2vsL1` is the *mean per-pixel* ΔE inside the
+Line 2 central rectangle, with `_std` capturing within-band stain
+uniformity (a useful uncertainty estimate alongside the mean).
+
+### Measurement region
+
+Central 60% of each line in both axes (20% margin each side) — avoids
+edge artifacts from line region boundaries and from the white plastic
+frame at membrane edges.
+
+### Practical interpretation
+
+| ΔE | Visual meaning |
+|---|---|
+| < 1 | Just-noticeable difference (lab conditions) |
+| 1-2 | Trained observer can distinguish |
+| 2-3 | Easily distinguishable to untrained eye |
+| > 5 | Clearly different colors |
 
 ## References
 
