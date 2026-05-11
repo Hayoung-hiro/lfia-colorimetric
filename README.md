@@ -100,7 +100,7 @@ fixed intensity independent of analyte concentration, plus two **test
 lines** (Lines 2, 3) whose stain scales with concentration.  We
 quantify each test line by its color *distance* from the control:
 
-$$\Delta E = \sqrt{(L^*_2 - L^*_1)^2 + (a^*_2 - a^*_1)^2 + (b^*_2 - b^*_1)^2}$$
+$$\Delta E = \sqrt{(L_2^* - L_1^*)^2 + (a_2^* - a_1^*)^2 + (b_2^* - b_1^*)^2}$$
 
 The control line acts as a natural normalization anchor: it absorbs
 per-image variation in illumination and camera exposure that would
