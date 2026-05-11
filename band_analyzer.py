@@ -11,8 +11,9 @@ DeltaE is calculated relative to Line 1 (no background region needed):
     - deltaE_line3_vs_line1 = mean per-pixel DeltaE of Line 3 vs Line 1 mean LAB
 """
 
+import cv2
 import numpy as np
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from skimage.color import rgb2lab
 from scipy.signal import find_peaks, peak_widths
 
@@ -44,6 +45,8 @@ class AnalysisResult:
     intensity_profile: np.ndarray   # Chroma profile for visualization
     deltaE_image: np.ndarray        # Per-pixel DeltaE map (vs Line 1)
     lab_image: np.ndarray           # Full LAB image
+    status: str = "OK"              # "OK" | "L{1,2,3}_MISSING" | "L{n}_WIDE"
+    line_statuses: list[str] = field(default_factory=list)  # per-line status
 
 
 # ---------------------------------------------------------------------------
@@ -78,11 +81,27 @@ def _central_y_range(line: 'LineRegion') -> tuple[int, int]:
     return y0, y1
 
 
+# Membrane-pixel mask thresholds for chroma profile averaging.  When the
+# crop touches the plastic frame (white, near-zero chroma), including
+# those columns in the per-row mean dilutes band peaks and degrades peak
+# detection.  We average chroma over membrane pixels only — pink/colored
+# pixels with non-trivial saturation.  DeltaE is computed downstream
+# from raw LAB so band colour is fully preserved.
+MEMBRANE_SAT_MIN = 25
+MEMBRANE_VAL_MIN = 80
+MEMBRANE_VAL_MAX = 240
+
+
 def compute_chroma_profile(strip_rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Compute CIELAB chroma profile and return LAB image.
 
     Chroma = sqrt(a*^2 + b*^2) -- measures colorfulness.
     Colored lines have HIGH chroma, blank membrane has LOW chroma.
+
+    The per-row mean is computed over membrane pixels only (excluding
+    white plastic frame columns), which prevents the row mean from
+    being diluted toward zero on rows where part of the crop touches
+    the cassette frame.
 
     Parameters
     ----------
@@ -92,13 +111,32 @@ def compute_chroma_profile(strip_rgb: np.ndarray) -> tuple[np.ndarray, np.ndarra
     Returns
     -------
     profile : np.ndarray
-        1-D array of length H with mean chroma per row.
+        1-D array of length H with mean membrane-pixel chroma per row.
     lab_image : np.ndarray
         CIELAB image, shape (H, W, 3). Returned to avoid recomputation.
     """
     lab = rgb2lab(_to_float64(strip_rgb))  # (H, W, 3)
     chroma = np.sqrt(lab[:, :, 1] ** 2 + lab[:, :, 2] ** 2)
-    profile = np.mean(chroma, axis=1)  # average across columns -> (H,)
+
+    # HSV mask: membrane pixels only (excludes white plastic columns)
+    if strip_rgb.dtype != np.uint8:
+        rgb_u8 = (
+            (strip_rgb * 255).astype(np.uint8)
+            if strip_rgb.max() <= 1.0
+            else strip_rgb.astype(np.uint8)
+        )
+    else:
+        rgb_u8 = strip_rgb
+    hsv = cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2HSV)
+    is_membrane = (
+        (hsv[:, :, 1] >= MEMBRANE_SAT_MIN)
+        & (hsv[:, :, 2] >= MEMBRANE_VAL_MIN)
+        & (hsv[:, :, 2] < MEMBRANE_VAL_MAX)
+    )
+
+    chroma_masked = np.where(is_membrane, chroma, 0.0)
+    counts = is_membrane.sum(axis=1)
+    profile = chroma_masked.sum(axis=1) / np.maximum(counts, 1)
     return profile, lab
 
 
@@ -154,6 +192,124 @@ def _smooth_profile(profile: np.ndarray, window: int = 11) -> np.ndarray:
     return smoothed[: len(profile)]
 
 
+# Physical priors (measured from test_0508, n=129)
+# -------------------------------------------------
+# The inter-band spacing in pixels is set by the kit and is far more
+# stable than absolute Y position fractions: gap12_frac mean 0.222,
+# std 0.008; gap23_frac mean 0.203, std 0.009 — i.e. *relative*
+# spacing has CV under 5 %, while *absolute* positions vary because
+# the crop sometimes has extra padding at top/bottom.
+EXPECTED_LINE_FRACS = (0.27, 0.49, 0.70)   # absolute position priors
+EXPECTED_GAP_PX_RANGE = (35, 50)            # inter-band gap in pixels
+EXPECTED_GAP_RATIO_RANGE = (0.7, 1.4)       # gap12 / gap23
+
+# Maximum per-peak deviation from its expected position, as a
+# fraction of strip_height.  Necessary because spacing alone can be
+# satisfied by a shifted triplet that includes a bottom shadow peak
+# (eg. test_2_15min_C1 where shadow at y≈176 beats real L1≈48 in
+# chroma sum).  Measured max deviation across 129 correct detections
+# is ~15 % of strip_height; 0.20 leaves safety margin.
+MAX_POSITION_DEV_FRAC = 0.20
+
+# Per-line half-width cap.  Cassette-median half-width across the
+# dataset ranges 3.9–8.7 px; we cap at 10 to absorb noise while
+# preventing Line-3 shadow widening from inflating the band region.
+MAX_HALF_WIDTH_PX = 10
+
+# Fallback position-prior search windows (used only when spacing-
+# based detection fails to find a valid triplet).
+SEARCH_WINDOW_FRAC = 0.10
+SEARCH_WINDOW_WIDE_FRAC = 0.15
+
+# Peak-strength threshold for accepting a peak: peak chroma must
+# rise this far above the profile floor (adaptive to image).
+PEAK_STRENGTH_FRAC = 0.30
+
+# Per-line relative-chroma threshold: a peak whose chroma is below
+# this fraction of the strongest peak gets flagged WEAK in status.
+RELATIVE_CHROMA_MIN = 0.40
+
+
+def _peak_in_window(
+    smoothed: np.ndarray,
+    center: int,
+    radius: int,
+    accept_threshold: float,
+) -> tuple[int, float] | None:
+    """Return (peak_y, peak_value) within ``center ± radius`` if the
+    in-window argmax exceeds ``accept_threshold``, otherwise ``None``."""
+    h = len(smoothed)
+    y0 = max(0, center - radius)
+    y1 = min(h, center + radius + 1)
+    if y1 - y0 < 3:
+        return None
+    window = smoothed[y0:y1]
+    local_peak = y0 + int(np.argmax(window))
+    if smoothed[local_peak] < accept_threshold:
+        return None
+    return local_peak, float(smoothed[local_peak])
+
+
+def _select_triplet_by_spacing(
+    peaks: np.ndarray, signal: np.ndarray, strip_h: int,
+) -> tuple[int, int, int] | None:
+    """Find the triplet of peaks satisfying both *spacing* (inter-peak
+    gaps inside ``EXPECTED_GAP_PX_RANGE`` with plausible ratio) and
+    *position* (each peak within ``MAX_POSITION_DEV_FRAC`` of its
+    expected fraction of ``strip_h``).  Among qualifying triplets the
+    one with the highest chroma sum wins.
+
+    The position filter is essential because spacing alone admits
+    shifted triplets that include bottom-shadow peaks; combining
+    spacing + position rejects those while still accepting genuine
+    cassette-padding variation.
+
+    Returns ``None`` if no triplet satisfies both constraints.
+    """
+    if len(peaks) < 3:
+        return None
+    sorted_peaks = np.sort(peaks).astype(int)
+    gap_min, gap_max = EXPECTED_GAP_PX_RANGE
+    ratio_min, ratio_max = EXPECTED_GAP_RATIO_RANGE
+
+    expected = [int(f * strip_h) for f in EXPECTED_LINE_FRACS]
+    max_dev = int(strip_h * MAX_POSITION_DEV_FRAC)
+
+    best: tuple[int, int, int] | None = None
+    best_score = -1.0
+    n = len(sorted_peaks)
+    for i in range(n - 2):
+        for j in range(i + 1, n - 1):
+            gap12 = int(sorted_peaks[j] - sorted_peaks[i])
+            if not (gap_min <= gap12 <= gap_max):
+                continue
+            for k in range(j + 1, n):
+                gap23 = int(sorted_peaks[k] - sorted_peaks[j])
+                if not (gap_min <= gap23 <= gap_max):
+                    continue
+                ratio = gap12 / gap23
+                if not (ratio_min <= ratio <= ratio_max):
+                    continue
+                p1, p2, p3 = (
+                    int(sorted_peaks[i]),
+                    int(sorted_peaks[j]),
+                    int(sorted_peaks[k]),
+                )
+                # Position check: each peak within max_dev of its
+                # expected L1/L2/L3 position.
+                if abs(p1 - expected[0]) > max_dev:
+                    continue
+                if abs(p2 - expected[1]) > max_dev:
+                    continue
+                if abs(p3 - expected[2]) > max_dev:
+                    continue
+                score = float(signal[p1] + signal[p2] + signal[p3])
+                if score > best_score:
+                    best_score = score
+                    best = (p1, p2, p3)
+    return best
+
+
 def detect_lines(
     profile: np.ndarray,
     strip_height: int,
@@ -161,141 +317,133 @@ def detect_lines(
     min_line_width_frac: float = 0.02,
     max_line_width_frac: float = 0.20,
     smooth_window: int | None = None,
-) -> list[LineRegion]:
-    """Detect exactly 3 colored lines from the chroma profile.
+) -> tuple[list[LineRegion], list[str]]:
+    """Detect 3 bands using physical position priors + cassette-median width.
 
-    Strategy:
-    1. Smooth the chroma profile
-    2. Find peaks (colored lines = high chroma peaks)
-    3. Select the 3 most prominent peaks
-    4. Determine line boundaries using peak_widths
-    5. Label as Line1 (top), Line2 (middle), Line3 (bottom)
-
-    If fewer than 3 peaks found, use adaptive fallback.
-    Lines should be in the central 80% of the strip (avoid edges).
-
-    Parameters
-    ----------
-    profile : np.ndarray
-        1-D chroma profile of length *strip_height*.
-    strip_height : int
-        Number of pixel rows in the membrane (== len(profile)).
-    min_line_width_frac : float
-        Minimum line half-width as fraction of strip height.
-    max_line_width_frac : float
-        Maximum line half-width as fraction of strip height.
-    smooth_window : int or None
-        Moving-average window for smoothing. ``None`` selects an
-        automatic value based on strip height.
+    Algorithm:
+      1. Smooth the chroma profile.
+      2. For each expected band position (L1/L2/L3, measured from the
+         kit), search for the local argmax inside a narrow window.
+      3. Accept the argmax as the band y-center iff its chroma value
+         exceeds an adaptive threshold (median + 30 % of dynamic range).
+      4. If the initial ±10 % window finds nothing strong enough, widen
+         to ±15 % and retry once.
+      5. Compute peak widths only for the found bands; assign every band
+         a uniform half-width = median of the found widths (same kit →
+         same physical band width; Line 3 shadow widening is capped).
+      6. Missing bands fall back to a placeholder LineRegion centered on
+         the expected position so downstream code is type-stable, but
+         the per-line status reflects the failure.
 
     Returns
     -------
     lines : list[LineRegion]
-        Three ``LineRegion`` entries: Line1 (top), Line2 (middle),
-        Line3 (bottom).
-
-    Raises
-    ------
-    ValueError
-        If fewer than three lines can be identified.
+        Three LineRegion entries (Line1, Line2, Line3) in top-to-bottom
+        order.  For a missing band the region is centred on the expected
+        position and sized with the cassette-median width.
+    line_statuses : list[str]
+        Per-line status: ``"OK"`` (found in narrow window), ``"WIDE"``
+        (found in wide fallback window), or ``"MISSING"`` (no strong
+        peak in either window).
     """
     if smooth_window is None:
-        # Adaptive: ~1-2% of strip height, but at least 5 and odd
         smooth_window = max(5, int(strip_height * 0.015) | 1)
-
     smoothed = _smooth_profile(profile, window=smooth_window)
 
-    # Focus on the central 80% to avoid edge artifacts
+    # Adaptive peak-strength threshold
+    profile_min = float(smoothed.min())
+    profile_max = float(smoothed.max())
+    accept_threshold = profile_min + (profile_max - profile_min) * PEAK_STRENGTH_FRAC
+
+    # Mask edge regions (top / bottom 10 %) so spurious edge peaks are
+    # excluded from the candidate set.
     margin = int(strip_height * 0.10)
-    central_start = margin
-    central_end = strip_height - margin
+    central_min = float(smoothed[margin:strip_height - margin].min())
+    masked_signal = smoothed.copy()
+    masked_signal[:margin] = central_min
+    masked_signal[strip_height - margin:] = central_min
 
-    # Mask edge regions by setting them to the minimum value
-    signal = smoothed.copy()
-    signal[:central_start] = signal[central_start:central_end].min()
-    signal[central_end:] = signal[central_start:central_end].min()
-
-    # --- Adaptive peak detection with fallback ---
+    # Step A — candidate peaks above the adaptive threshold
     min_distance = max(3, int(strip_height * 0.06))
+    peaks_raw, _ = find_peaks(
+        masked_signal, distance=min_distance, prominence=1,
+    )
+    peaks = peaks_raw[smoothed[peaks_raw] >= accept_threshold]
 
-    # Try progressively less stringent prominence thresholds
-    prominence_fracs = [0.10, 0.05, 0.02, 0.01, 0.005]
-    sig_range = signal.max() - signal.min()
-    peaks = np.array([], dtype=int)
+    # Step B — spacing + position based triplet selection (preferred)
+    triplet = _select_triplet_by_spacing(peaks, smoothed, strip_height)
+    found_peaks: list[int | None] = []
+    line_statuses: list[str] = ["OK", "OK", "OK"]
 
-    for frac in prominence_fracs:
-        min_prominence = sig_range * frac
-        peaks, properties = find_peaks(
-            signal,
-            distance=min_distance,
-            prominence=min_prominence,
+    if triplet is not None:
+        found_peaks = [triplet[0], triplet[1], triplet[2]]
+    else:
+        # Step C — position-prior fallback when spacing selection fails
+        narrow_r = int(strip_height * SEARCH_WINDOW_FRAC)
+        wide_r = int(strip_height * SEARCH_WINDOW_WIDE_FRAC)
+        for line_idx, frac in enumerate(EXPECTED_LINE_FRACS):
+            center = int(frac * strip_height)
+            result = _peak_in_window(smoothed, center, narrow_r, accept_threshold)
+            if result is not None:
+                found_peaks.append(result[0])
+                line_statuses[line_idx] = "WIDE"  # fallback path
+                continue
+            result = _peak_in_window(smoothed, center, wide_r, accept_threshold)
+            if result is not None:
+                found_peaks.append(result[0])
+                line_statuses[line_idx] = "WIDE"
+            else:
+                found_peaks.append(None)
+                line_statuses[line_idx] = "MISSING"
+
+    # Relative-chroma check: flag a line as WEAK when its peak is far
+    # below the strongest peak's chroma (e.g. faded control line).
+    real_chromas = [
+        float(smoothed[p]) for p in found_peaks if p is not None
+    ]
+    if real_chromas:
+        max_chroma = max(real_chromas)
+        weak_threshold = max_chroma * RELATIVE_CHROMA_MIN
+        for i, peak_y in enumerate(found_peaks):
+            if peak_y is None:
+                continue
+            if line_statuses[i] != "OK":
+                continue  # don't overwrite WIDE/MISSING with WEAK
+            if float(smoothed[peak_y]) < weak_threshold:
+                line_statuses[i] = "WEAK"
+
+    # Width computation with global cap (Issue #3 — Line 3 shadow does
+    # not inflate the band region; same-kit bands share the cassette-
+    # median half-width).
+    real_peaks = np.array(
+        [p for p in found_peaks if p is not None], dtype=int,
+    )
+    min_hw = max(3, int(strip_height * min_line_width_frac))
+    if len(real_peaks) >= 1:
+        widths, _, _, _ = peak_widths(
+            smoothed, real_peaks, rel_height=0.5,  # tighter than 0.7
         )
-        # Filter peaks to central region
-        peaks = peaks[
-            (peaks >= central_start) & (peaks < central_end)
-        ]
-        if len(peaks) >= 3:
-            break
+        half_widths = widths / 2.0
+        target_hw = int(np.clip(
+            float(np.median(half_widths)), min_hw, MAX_HALF_WIDTH_PX,
+        ))
+    else:
+        target_hw = max(min_hw, int(strip_height * 0.03))
 
-    if len(peaks) < 3:
-        # Fallback: pick the 3 highest chroma points in the central region
-        central_signal = signal[central_start:central_end]
-        sorted_idx = np.argsort(central_signal)[::-1] + central_start
-        selected = [sorted_idx[0]]
-        for idx in sorted_idx[1:]:
-            if all(abs(int(idx) - int(s)) >= min_distance for s in selected):
-                selected.append(idx)
-            if len(selected) == 3:
-                break
-        if len(selected) < 3:
-            raise ValueError(
-                "Could not detect 3 line regions on the membrane. "
-                "The image may not contain 3 visible colored lines."
-            )
-        peaks = np.sort(np.array(selected))
-
-    # If more than 3 peaks, select the best triplet balancing
-    # even spacing with high prominence.  Lane marks or sample-pad
-    # artifacts break even spacing and will be de-prioritised.
-    if len(peaks) > 3:
-        prominences = np.array(
-            [signal[p] - signal.min() for p in peaks]
+    labels = ["Line1", "Line2", "Line3"]
+    lines: list[LineRegion] = []
+    for i, peak_y in enumerate(found_peaks):
+        y_center = (
+            peak_y if peak_y is not None
+            else int(EXPECTED_LINE_FRACS[i] * strip_height)
         )
-        peaks = np.sort(np.array(
-            _select_evenly_spaced_triplet(peaks, prominences)
+        y_start = max(0, y_center - target_hw)
+        y_end = min(strip_height - 1, y_center + target_hw)
+        lines.append(LineRegion(
+            y_start=y_start, y_end=y_end, line_idx=i, label=labels[i],
         ))
 
-    # --- Determine line widths using scipy peak_widths ---
-    # rel_height=0.7 gives tighter boundaries closer to the peak center
-    widths, width_heights, left_ips, right_ips = peak_widths(
-        signal, peaks, rel_height=0.7
-    )
-
-    min_hw = max(3, int(strip_height * min_line_width_frac))
-    max_hw = int(strip_height * max_line_width_frac)
-
-    def _line_extent(center: int, idx: int) -> tuple[int, int]:
-        """Return (y_start, y_end) for a line, clamped to image bounds."""
-        half_w = int(np.clip(widths[idx] / 2, min_hw, max_hw))
-        y_start = max(0, center - half_w)
-        y_end = min(strip_height - 1, center + half_w)
-        return y_start, y_end
-
-    # Build LineRegion objects, ordered top to bottom
-    labels = ["Line1", "Line2", "Line3"]
-    lines = []
-    for i, peak_pos in enumerate(peaks):
-        y_start, y_end = _line_extent(int(peak_pos), i)
-        lines.append(
-            LineRegion(
-                y_start=y_start,
-                y_end=y_end,
-                line_idx=i,
-                label=labels[i],
-            )
-        )
-
-    return lines
+    return lines, line_statuses
 
 
 # ---------------------------------------------------------------------------
@@ -407,8 +555,8 @@ def analyze_membrane(membrane_rgb: np.ndarray) -> AnalysisResult:
     # Step 1: chroma profile (also returns pre-computed LAB image)
     profile, lab_image = compute_chroma_profile(membrane_rgb)
 
-    # Step 2: detect 3 lines
-    lines = detect_lines(profile, strip_height)
+    # Step 2: detect 3 lines (position-prior search, cassette-median width)
+    lines, line_statuses = detect_lines(profile, strip_height)
 
     # Step 3: DeltaE vs Line 1 (reuses LAB -- no second conversion)
     (
@@ -432,6 +580,22 @@ def analyze_membrane(membrane_rgb: np.ndarray) -> AnalysisResult:
             float(np.mean(patch[:, :, 2])),
         )
 
+    # Overall status: worst per-line status governs.
+    # Priority: MISSING > WIDE > WEAK > OK
+    def _flagged(target: str) -> list[str]:
+        return [
+            f"L{i + 1}" for i, s in enumerate(line_statuses) if s == target
+        ]
+
+    if any(s == "MISSING" for s in line_statuses):
+        status = f"{'+'.join(_flagged('MISSING'))}_MISSING"
+    elif any(s == "WIDE" for s in line_statuses):
+        status = f"{'+'.join(_flagged('WIDE'))}_WIDE"
+    elif any(s == "WEAK" for s in line_statuses):
+        status = f"{'+'.join(_flagged('WEAK'))}_WEAK"
+    else:
+        status = "OK"
+
     return AnalysisResult(
         line1_mean_lab=_mean_lab(lines[0]),
         line2_mean_lab=_mean_lab(lines[1]),
@@ -444,4 +608,6 @@ def analyze_membrane(membrane_rgb: np.ndarray) -> AnalysisResult:
         intensity_profile=profile,
         deltaE_image=deltaE_image,
         lab_image=lab_image,
+        status=status,
+        line_statuses=line_statuses,
     )

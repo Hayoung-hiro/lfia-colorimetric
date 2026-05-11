@@ -345,6 +345,8 @@ def save_results_csv(results: list, save_path: str):
         "deltaE_L2vsL1_std",
         "deltaE_L3vsL1",
         "deltaE_L3vsL1_std",
+        "status",
+        "line_statuses",
     ]
 
     Path(save_path).parent.mkdir(parents=True, exist_ok=True)

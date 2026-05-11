@@ -74,6 +74,8 @@ def analyze_file(
                 "deltaE_L2vsL1_std": round(analysis.deltaE_line2_vs_line1_std, 4),
                 "deltaE_L3vsL1":     round(analysis.deltaE_line3_vs_line1, 4),
                 "deltaE_L3vsL1_std": round(analysis.deltaE_line3_vs_line1_std, 4),
+                "status":            analysis.status,
+                "line_statuses":     "|".join(analysis.line_statuses),
             }
             results.append(result)
 
