@@ -49,8 +49,9 @@ Automated CIELAB color space analysis pipeline for Lateral Flow Immunoassay (LFI
 
 - Data classes (`@dataclass`) for structured data flow: `Anchor`, `CassetteDetection`, `MembraneROI`, `LineRegion`, `AnalysisResult`
 - Anchor-based hypothesize-and-verify: pink membrane primary, S-well and white outline fallbacks, with score-based confidence labeling (`high`/`low`/`fallback`)
-- Spacing-aware peak selection (`_select_evenly_spaced_triplet`) in `detect_lines()` to exclude lane marks
-- Adaptive peak detection with multiple prominence thresholds in `detect_lines()`
+- Spacing + position prior peak selection (`_select_triplet_by_spacing`) in `detect_lines()` to exclude lane marks and bottom-shadow shifts
+- Adaptive peak detection with profile-relative strength thresholds in `detect_lines()`
+- Central-band integrity check in `analyze_membrane()` to flag broken bands (chroma only at row edges) as MISSING
 - Morphological operations (open/close/erode/dilate) for noise removal throughout `strip_detector.py`
 
 ## Dependencies

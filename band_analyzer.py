@@ -144,43 +144,6 @@ def compute_chroma_profile(strip_rgb: np.ndarray) -> tuple[np.ndarray, np.ndarra
 # Step 2 - Line detection
 # ---------------------------------------------------------------------------
 
-def _select_evenly_spaced_triplet(
-    peaks: np.ndarray,
-    scores: np.ndarray,
-    spacing_weight: float = 0.6,
-) -> list[int]:
-    """Select 3 peaks that balance even spacing with high score.
-
-    Real LFIA bands are roughly equally spaced. Lane marks and
-    sample-pad artifacts break this pattern. By preferring evenly-
-    spaced triplets we naturally exclude such false peaks.
-    """
-    from itertools import combinations
-
-    if len(peaks) <= 3:
-        return sorted(peaks[:3].tolist())
-
-    score_max = float(np.max(scores)) if np.max(scores) > 0 else 1.0
-    best_triplet = None
-    best_quality = -1.0
-
-    for combo in combinations(range(len(peaks)), 3):
-        p0, p1, p2 = peaks[combo[0]], peaks[combo[1]], peaks[combo[2]]
-        gap1 = p1 - p0
-        gap2 = p2 - p1
-        if gap1 <= 0 or gap2 <= 0:
-            continue
-        spacing_score = min(gap1, gap2) / max(gap1, gap2)
-        chroma_score = sum(scores[i] for i in combo) / (3 * score_max)
-        quality = (spacing_weight * spacing_score
-                   + (1 - spacing_weight) * chroma_score)
-        if quality > best_quality:
-            best_quality = quality
-            best_triplet = sorted([int(p0), int(p1), int(p2)])
-
-    return best_triplet if best_triplet else sorted(peaks[:3].tolist())
-
-
 def _smooth_profile(profile: np.ndarray, window: int = 11) -> np.ndarray:
     """Simple moving-average smoothing to suppress noise."""
     if window < 3 or len(profile) < window:
